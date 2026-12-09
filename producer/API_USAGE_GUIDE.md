@@ -36,7 +36,10 @@ graph TD
 
 ```json
 {
-  "job_id": "string (Opcional - ID del grupo de scraping. Se autogenera si se omite)",
+  "job_id": "string (Opcional - ID del dataset/misión reutilizable entre días. Se autogenera si se omite)",
+  "run_id": "string (Opcional - ID único de esta ejecución concreta; se autogenera si se omite)",
+  "execution_mode": "batch | fast_batch (Opcional - Por defecto 'batch')",
+  "deadline_seconds": "integer (Opcional, 30..3600 - Límite SLA en fast_batch; por defecto 300s)",
   "tasks": [
     "Array de objetos TaskModel (Mínimo 1 tarea, máximo 1000)"
   ],
@@ -51,10 +54,29 @@ graph TD
 ```json
 {
   "job_id": "amazon-laptops-2026",
+  "run_id": "run-a1b2c3d4e5f6",
+  "execution_mode": "batch",
+  "deadline_at": null,
   "status": "accepted",
   "message": "El procesamiento ha comenzado en segundo plano."
 }
 ```
+
+> **Nota sobre `job_id` vs `run_id`:** Un mismo `job_id` puede reutilizarse entre múltiples llamadas y días (por ejemplo `bancos-noticias` o `sec-edgar-filings`). Cada llamada `POST /v1/scraping/tasks` genera o valida su propio `run_id` único (si se repite un `run_id` existente, devuelve `409 Conflict`).
+
+---
+
+## ⚡ 2b. Seguimiento de Ejecuciones y Modo Híbrido `fast_batch`
+
+Cuando un orquestador (ej. Airflow) necesita resultados en minutos sin esperar al CronJob batch de 15 minutos, envía `execution_mode: "fast_batch"`:
+- **Enrutamiento prioritario:** Las tareas viajan a `scraping-tasks-static-fast` / `scraping-tasks-dynamic-fast`, consumidas con prioridad estricta por `PrioritySQSConsumer`.
+- **Reintentos rápidos y SLA:** `max_retries` se acota a `2` con backoffs cortos (`3s/6s` timeout, `5s/10s` 5xx, `10s/20s` blocked) y descarte si supera `deadline_at`.
+- **Auto-compactación inmediata:** Al completarse el `100%` (o vencer `deadline_at`), Redis dispara el Fast Compactor (`--fast-daemon` gestionado por KEDA desde `0` réplicas), dejando los Parquet ZSTD en S3/R2 bajo `compacted-data/job_id={job_id}/...` en segundos.
+
+### Endpoints de Consulta de Estado
+
+1. **`GET /v1/scraping/runs/{run_id}`**: Devuelve progreso (`total_tasks`, `succeeded`, `failed`, `pending`, `completion_rate`, `success_rate`), tiempos (`elapsed_seconds`, `scraping_duration_seconds`, `compaction_duration_seconds`), rutas S3 (`parquet_files`, `total_rows_compacted`), errores (`by_category`, `failed_tasks`) y `is_terminal` (`READY`, `PARTIAL_READY`, `COMPLETED`, `FAILED`).
+2. **`GET /v1/scraping/jobs/{job_id}/runs?limit=20`**: Lista el histórico de ejecuciones recientes asociadas a un `job_id`.
 
 ---
 

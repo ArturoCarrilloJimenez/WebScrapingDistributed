@@ -33,6 +33,24 @@ class Settings(BaseSettings):
     # Si True: Borra los JSONL de MinIO inmediatamente tras confirmar la subida del Parquet a S3
     delete_raw_after_compaction: bool = True
 
+    # Redis (cola reactiva compaction:fast:queue y estado de runs)
+    redis_host: str = "localhost"
+    redis_port: int = 6379
+    redis_password: str = ""
+    redis_db: int = 0
+
+    # PostgreSQL (actualización final del estado de scraping_runs a READY / PARTIAL_READY)
+    postgres_host: str = "localhost"
+    postgres_port: int = 5432
+    postgres_user: str = "postgres"
+    postgres_password: str = "postgres"
+    postgres_db: str = "webscraping_db"
+
+    # Aislamiento y tiempos del Fast Compactor
+    fast_compactor_orphan_grace_seconds: int = 3600  # El CronJob batch solo rescata run_id= huérfanos > 1h
+    fast_compactor_blpop_timeout: int = 5
+    fast_compactor_partial_flush_grace_seconds: float = 3.0
+
     # Se usa model_config con SettingsConfigDict
     model_config = SettingsConfigDict(
         env_file=".env",

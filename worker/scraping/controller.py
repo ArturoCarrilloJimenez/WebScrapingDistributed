@@ -1,10 +1,12 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 from shared.logging import Logger
 from infrastructure.task.base import BaseConsumer
-from shared.models import ScrapingTask
+from shared.models import ScrapingTask, ExecutionMode
 from scraping.parsers import ParserFactory
 from scraping.exceptions import ErrorCategory, ScrapingError
 from scraping.services.storage_buffer import JobBufferService
+from scraping.services.run_reporter import WorkerRunReporter
 from scraping.security import DomainRateLimiter, RobotsCacheService
 from config.settings import settings
 
@@ -21,12 +23,14 @@ class WorkerController:
         buffer_service: JobBufferService | None = None,
         rate_limiter: DomainRateLimiter | None = None,
         robots_service: RobotsCacheService | None = None,
+        run_reporter: WorkerRunReporter | None = None,
     ):
         self.consumer = consumer
         self.parser_factory = parser_factory
         self.buffer_service = buffer_service
         self.rate_limiter = rate_limiter or DomainRateLimiter()
         self.robots_service = robots_service or RobotsCacheService()
+        self.run_reporter = run_reporter
         self.max_concurrency = max_concurrency
         self.semaphore = asyncio.Semaphore(max_concurrency)
         self.running = True
@@ -110,12 +114,14 @@ class WorkerController:
         except Exception as e:
             log.error(f"Error cerrando navegadores Playwright en el shutdown: {e}")
 
-        # PASO 7: Cerrar servicios de seguridad y conexiones a Redis
+        # PASO 7: Cerrar servicios de seguridad, reporter de runs y conexiones a Redis
         try:
             if hasattr(self.rate_limiter, "close"):
                 await self.rate_limiter.close()
             if hasattr(self.robots_service, "close"):
                 await self.robots_service.close()
+            if self.run_reporter and hasattr(self.run_reporter, "close"):
+                await self.run_reporter.close()
         except Exception as e:
             log.error(f"Error cerrando servicios de seguridad en shutdown: {e}")
 
@@ -140,12 +146,42 @@ class WorkerController:
         finally:
             await self._execute_shutdown()
 
+    @staticmethod
+    def _is_past_deadline(task: ScrapingTask, extra_seconds: float = 0.0) -> bool:
+        """Comprueba si una tarea fast_batch ha superado (o superará) su deadline_at."""
+        if task.execution_mode != ExecutionMode.FAST_BATCH or task.deadline_at is None:
+            return False
+        deadline = (
+            task.deadline_at
+            if task.deadline_at.tzinfo is not None
+            else task.deadline_at.replace(tzinfo=timezone.utc)
+        )
+        return datetime.now(timezone.utc) + timedelta(seconds=extra_seconds) >= deadline
+
+    async def _report_terminal_failure(self, task: ScrapingTask, category: str, message: str) -> None:
+        """Notifica de forma segura una tarea descartada definitivamente al Run Reporter."""
+        if self.run_reporter is not None:
+            await self.run_reporter.report_failed_task(task, category=category, message=message)
+
     async def _process_task_wrapper(self, task: ScrapingTask):
         """Envoltorio para gestionar el semáforo y el ciclo de vida"""
         async with self.semaphore:
             # Antes de procesar, verificamos si el motor sigue corriendo. Esto evita disparar tareas nuevas durante el apagado.
             if not self.running:
                 log.warning(f"Evitando disparo de red para tarea {task.task_id} debido a apagado del motor.")
+                return
+
+            # 0. Descarte inmediato si la tarea fast_batch ya excedió su deadline
+            if self._is_past_deadline(task):
+                log.warning(
+                    f"Tarea fast_batch {task.task_id} (run={task.run_id}) descartada por superar deadline_at."
+                )
+                await self._report_terminal_failure(
+                    task,
+                    category="DEADLINE_EXCEEDED",
+                    message="La tarea llegó al worker después de expirar deadline_at.",
+                )
+                await self.ack_queue.put(task)
                 return
 
             # 1. Verificación legal y cumplimiento normativo (robots.txt)
@@ -158,6 +194,11 @@ class WorkerController:
             if not allowed:
                 log.warning(
                     f"Tarea {task.task_id} descartada por cumplimiento normativo de robots.txt (Status: {robots_status}) | URL: {task.url}"
+                )
+                await self._report_terminal_failure(
+                    task,
+                    category="ROBOTS_DISALLOWED",
+                    message=f"Descartada por robots.txt (Status: {robots_status})",
                 )
                 # Borrar inmediatamente de SQS para no generar reintentos innecesarios
                 await self.ack_queue.put(task)
@@ -178,7 +219,7 @@ class WorkerController:
                 log.info(
                     f"Datos extraídos de {task.task_id} | URL: {task.url} | Parser: {task.parser_type.value}")
 
-                # Si todo sale bien, lo enviamos al buffer de ACK (borrar de SQS)
+                # Si todo sale bien, lo enviamos al buffer de S3 (reporta progreso y ACK al confirmar subida)
                 await self.buffer_service.add_record(result)
                 log.info(
                     f"Tarea completada y enviada para ACK: {task.task_id}")
@@ -187,6 +228,13 @@ class WorkerController:
 
             except Exception as e:
                 log.error(f"Fallo en tarea {task.task_id}: {str(e)}")
+                if task.execution_mode == ExecutionMode.FAST_BATCH and task.retry_count >= task.max_retries:
+                    await self._report_terminal_failure(
+                        task,
+                        category="UNEXPECTED_ERROR",
+                        message=str(e),
+                    )
+                    await self.ack_queue.put(task)
 
 
     async def _ack_flusher(self):
@@ -257,6 +305,7 @@ class WorkerController:
         if category in [ErrorCategory.NOT_FOUND, ErrorCategory.INVALID_SCHEMA]:
             log.error(
                 f"Error Fatal [{category.value}] en tarea {task.task_id}: {str(error)}. Forzando ACK (Muerte del mensaje).")
+            await self._report_terminal_failure(task, category=category.value, message=str(error))
             # Mandamos al flusher para borrarlo de SQS. Esto evita que los 404 huelguen en el clúster.
             await self.ack_queue.put(task)
             return
@@ -265,30 +314,42 @@ class WorkerController:
         if task.retry_count >= task.max_retries:
             log.error(
                 f"Tarea {task.task_id} superó el máximo de reintentos ({task.retry_count}/{task.max_retries}) por [{category.value}]. Eliminando de la cola principal (descartada).")
+            await self._report_terminal_failure(task, category=category.value, message=str(error))
             await self.ack_queue.put(task)
             return
 
         # Incrementar contador de intentos internos
         task.retry_count = task.retry_count + 1
+        is_fast = task.execution_mode == ExecutionMode.FAST_BATCH
 
-        # --- ESTRATEGIA DE REINTENTO SEGÚN LA CATEGORÍA ---
+        # --- ESTRATEGIA DE REINTENTO SEGÚN MODO Y CATEGORÍA ---
+        delay = 15 * task.retry_count
         if category == ErrorCategory.TIMEOUT:
-            # Un timeout requiere un backoff corto
-            delay = 5 * task.retry_count
+            delay = (3 * task.retry_count) if is_fast else (5 * task.retry_count)
             log.warning(
-                f"Timeout en tarea {task.task_id}. Reintento {task.retry_count} en {delay}s.")
+                f"Timeout en tarea {task.task_id} ({task.execution_mode.value}). Reintento {task.retry_count} en {delay}s.")
 
         elif category == ErrorCategory.BLOCKED:
-            # Un bloqueo antibot requiere enfriar la IP / rotar proxy. Backoff agresivo + Jitter
-            delay = min(30 * (2 ** task.retry_count), 300)
+            delay = (10 * task.retry_count) if is_fast else min(30 * (2 ** task.retry_count), 300)
             log.warning(
-                f"Bloqueo detectado en tarea {task.task_id}. Enfriando infraestructura por {delay}s.")
+                f"Bloqueo detectado en tarea {task.task_id} ({task.execution_mode.value}). Enfriando infraestructura por {delay}s.")
 
         elif category == ErrorCategory.SERVER_ERROR:
-            # Tenías duda con el 500: SÍ se reintenta. Los errores 5xx (500, 502, 503) suelen ser
-            # micro-caídas del servidor remoto o despliegues en caliente del objetivo.
-            delay = 15 * task.retry_count
+            delay = (5 * task.retry_count) if is_fast else (15 * task.retry_count)
             log.warning(
-                f"Error de servidor remoto en tarea {task.task_id}. Reintento en {delay}s.")
+                f"Error de servidor remoto en tarea {task.task_id} ({task.execution_mode.value}). Reintento en {delay}s.")
+
+        # Si el reintento caería fuera del deadline en fast_batch, descartamos inmediatamente para no bloquear el SLA
+        if is_fast and self._is_past_deadline(task, extra_seconds=float(delay)):
+            log.warning(
+                f"Reintento de tarea fast_batch {task.task_id} en {delay}s excede deadline_at. Descartando."
+            )
+            await self._report_terminal_failure(
+                task,
+                category=category.value,
+                message=f"{str(error)} (reintento omitido por deadline_at)",
+            )
+            await self.ack_queue.put(task)
+            return
 
         await self.consumer.heartbeat(task, visibility_timeout=delay)

@@ -27,7 +27,8 @@ El cliente envía una carga masiva de trabajo y recibe una respuesta instantáne
 | **Capa Activa Anti-Bot (`HoneypotGuard`)** | Filtrado activo de trampas Honeypot en HTML estático (bs4) e inspección batch en JavaScript (~15 ms) en Chromium (Playwright). |
 | **Gestión Eficiente de Recursos V8** | Límite estricto de RAM por pestaña (512MB), recolección de basura `gc.collect()` y reciclaje automático de Chromium cada 25 tareas. |
 | **Resiliencia & Backoff Dinámico** | Clasificación de excepciones con recálculo dinámico de Visibility Timeout en SQS (exponencial con jitter para bloqueos 403/429, lineal para timeouts/5xx). |
-| **Orquestación Cloud-Native & K8s** | Despliegue automatizado con Kustomize, KEDA autoscaling (Scale-to-Zero), CronJob compactor y CI/CD en GitHub Actions con **119 tests (100% verdes)** y **98% cobertura** en Producer. |
+| **Orquestación Cloud-Native & K8s** | Despliegue automatizado con Kustomize, KEDA autoscaling (Scale-to-Zero), CronJob compactor, Fast Compactor reactivo y CI/CD en GitHub Actions con **152 tests (100% verdes)**. |
+| **Arquitectura Híbrida (`batch` + `fast_batch`)** | Carril prioritario SQS (`-fast`) con `PrioritySQSConsumer`, seguimiento por `run_id` en PostgreSQL + Redis Lua (`GET /v1/scraping/runs/{run_id}`), reintentos cortos, SLA `deadline_at` (`PARTIAL_READY`) y auto-compactación inmediata gestionada por KEDA (`0` réplicas en reposo). |
 
 ---
 
@@ -45,8 +46,8 @@ graph TD
         Producer <-->|L1 RAM / L2 Async| Postgres[(PostgreSQL - Políticas de Dominio)]
     end
 
-    Producer -->|Router: static_css| SQSStatic[(SQS - scraping-tasks-static)]
-    Producer -->|Router: dynamic_playwright| SQSDynamic[(SQS - scraping-tasks-dynamic)]
+    Producer -->|Router: static_css| SQSStatic[(SQS - scraping-tasks-static / -fast)]
+    Producer -->|Router: dynamic_playwright| SQSDynamic[(SQS - scraping-tasks-dynamic / -fast)]
     
     subgraph Cluster de Workers Estáticos
         WorkerS1[Worker Static 1]
@@ -76,7 +77,7 @@ graph TD
     WorkerD1 -->|ACK Batch Delete| SQSDynamic
 
     subgraph ETL Job Compactor
-        CompactorJob[Compactor Dual-Target]
+        CompactorJob[Compactor Dual-Target Batch / Fast Daemon]
     end
 
     MinIO -->|1. Lectura RAW_S3_* en streaming| CompactorJob
@@ -93,7 +94,8 @@ El **Producer** es una API de alto rendimiento desarrollada con **FastAPI**:
 - **Contexto Jerárquico Resiliente**: Soporta metadatos de contexto a nivel de lote (`request.context`) e individuales por tarea (`task.context`), combinándolos con precedencia de tarea y persistencia hasta S3/Parquet.
 - **Gobernanza Centralizada (`/v1/domains`)**: Endpoints REST para crear, consultar, actualizar o eliminar políticas de dominio con resolución jerárquica (`data.sec.gov` ➔ `sec.gov` ➔ `default`).
 - **Resiliencia L1/L2**: Caché L1 en memoria (0.001 ms) para no sobrecargar la base de datos, respaldada por **PostgreSQL** L2 con bucle de auto-reconexión cada 30 segundos (`_background_db_health_and_sync`).
-- **Enrutamiento Dinámico**: Dirige las tareas a `scraping-tasks-static` o `scraping-tasks-dynamic` según el `parser_type`.
+- **Enrutamiento Dinámico**: Dirige las tareas a `scraping-tasks-static` o `scraping-tasks-dynamic` (o a sus colas prioritarias `-fast` cuando `execution_mode="fast_batch"`).
+- **Seguimiento por `run_id` & SLA Watchdog**: Cada `POST /v1/scraping/tasks` genera/registra un `run_id` único dentro de un `job_id` reutilizable (`scraping_runs` en PostgreSQL + estado caliente en Redis). Expone `GET /v1/scraping/runs/{run_id}` y `GET /v1/scraping/jobs/{job_id}/runs` para orquestadores como Airflow, además de un watchdog cada 10s para cerrar runs vencidos (`PARTIAL_READY`).
 - **Batching SQS & Conexión Singleton**: Utiliza `aioboto3` con un pool sintonizado (`max_pool_connections=250`) para despachar tareas en lotes de hasta 10 mensajes (`SendMessageBatch`).
 
 > 📖 **Guía Completa de Uso de la API:** Consulta el [Manual Detallado de Uso de la API Producer](producer/API_USAGE_GUIDE.md).
@@ -247,7 +249,7 @@ Esto inicia:
 3. **`redis`** en el puerto `6379` para Token Bucket y caché de `robots.txt`.
 4. **`minio`** en el puerto `9000` (Consola Web en `9001`) para la Landing Zone de micro-escrituras.
 5. **`emulator-aws` (Floci)** en el puerto `4566` con colas SQS inicializadas.
-6. **`worker-static`** y **`worker-dynamic`** consumiendo concurrentemente.
+6. **`worker-static`**, **`worker-dynamic`** y **`fast-compactor`** (`--fast-daemon` para `fast_batch`).
 
 Para escalar réplicas de workers:
 ```bash
@@ -294,20 +296,20 @@ uv run python compact_s3.py
 
 ---
 
-## 🧪 Batería de Pruebas Unitarias e Integración (117 Tests)
+## 🧪 Batería de Pruebas Unitarias e Integración (152 Tests)
 
 Cada componente dispone de su propia suite aislada sin dependencias de infraestructura en la nube:
 
 ```bash
-# 1. Tests del Producer API (23 tests - 98% cobertura)
+# 1. Tests del Producer API (38 tests)
 cd producer
 uv run pytest --cov=producer
 
-# 2. Tests del Worker (84 tests - Parsers, Honeypot, Redis, robots.txt, Resiliencia)
+# 2. Tests del Worker (99 tests - Parsers, PrioritySQSConsumer, Honeypot, Redis, robots.txt, Resiliencia)
 cd ../worker
 uv run pytest
 
-# 3. Tests del Job ETL Compactor (10 tests - Dual S3, Delete-on-Success, Parquet ZSTD)
+# 3. Tests del Job ETL Compactor (15 tests - Dual S3, Fast-Batch single-run, Delete-on-Success, Parquet ZSTD)
 cd ../jobs
 uv run pytest
 ```
@@ -332,7 +334,8 @@ uv run pytest
 - [x] **Resiliencia & Backoff Dinámico**: Clasificación de fallos en SQS (lineal vs exponencial agresivo).
 - [x] **Infraestructura como Código (IaC)**: Módulos Terraform (`infra/terraform/`) para SQS, DLQ y S3.
 - [x] **Kubernetes & KEDA**: Despliegues, KEDA Scale-to-Zero, MinIO, PostgreSQL y CronJob de compactación.
-- [x] **Suite de Tests Exhaustiva & Calidad SonarCloud**: 117 tests verdes (100% éxito) con **98% cobertura en Producer**.
+- [x] **Suite de Tests Exhaustiva & Calidad SonarCloud**: 152 tests verdes (100% éxito).
+- [x] **Arquitectura Híbrida `Fast-Batch` + Run Tracker**: Colas prioritarias `-fast`, `PrioritySQSConsumer`, tracking atómico por `run_id` en PostgreSQL + Redis Lua, SLA `deadline_at` y Fast Compactor gestionado por KEDA (`0` réplicas en reposo).
 - [ ] **Validación Operativa End-to-End en Vivo**: Ingestión real masiva de SEC EDGAR con consolidación en Parquet sobre clúster.
 - [x] **Despliegue en VPS Hetzner (K3s)**: Instalación ligera en servidor de producción.
 - [ ] **Dashboard de Telemetría (Prometheus & Grafana)**: Métricas en tiempo real de latencia, backoff y tokens de dominio.

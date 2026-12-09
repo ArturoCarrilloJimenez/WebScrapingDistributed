@@ -68,6 +68,25 @@ resource "aws_sqs_queue" "scraping_tasks_static" {
   }
 }
 
+# Cola prioritaria para tareas estáticas fast_batch (baja latencia)
+resource "aws_sqs_queue" "scraping_tasks_static_fast" {
+  name                       = "scraping-tasks-static-fast"
+  visibility_timeout_seconds = 120
+  receive_wait_time_seconds  = 20
+  sqs_managed_sse_enabled    = true
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.scraping_tasks_dlq_static.arn
+    maxReceiveCount     = 6
+  })
+
+  tags = {
+    Project     = "WebScrapingDistributed"
+    Environment = var.is_local ? "local" : "production"
+    Type        = "Worker-Static-Fast"
+  }
+}
+
 # DLQ para tareas dinámicas (14 días de retención)
 resource "aws_sqs_queue" "scraping_tasks_dlq_dynamic" {
   name                      = "scraping-tasks-dlq-dynamic"
@@ -98,6 +117,25 @@ resource "aws_sqs_queue" "scraping_tasks_dynamic" {
     Project     = "WebScrapingDistributed"
     Environment = var.is_local ? "local" : "production"
     Type        = "Worker-Dynamic"
+  }
+}
+
+# Cola prioritaria para tareas dinámicas fast_batch (Playwright baja latencia)
+resource "aws_sqs_queue" "scraping_tasks_dynamic_fast" {
+  name                       = "scraping-tasks-dynamic-fast"
+  visibility_timeout_seconds = 300
+  receive_wait_time_seconds  = 20
+  sqs_managed_sse_enabled    = true
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.scraping_tasks_dlq_dynamic.arn
+    maxReceiveCount     = 6
+  })
+
+  tags = {
+    Project     = "WebScrapingDistributed"
+    Environment = var.is_local ? "local" : "production"
+    Type        = "Worker-Dynamic-Fast"
   }
 }
 
@@ -140,8 +178,10 @@ resource "aws_iam_user_policy" "scraper_bot_sqs_policy" {
         ]
         Resource = [
           aws_sqs_queue.scraping_tasks_static.arn,
+          aws_sqs_queue.scraping_tasks_static_fast.arn,
           aws_sqs_queue.scraping_tasks_dlq_static.arn,
           aws_sqs_queue.scraping_tasks_dynamic.arn,
+          aws_sqs_queue.scraping_tasks_dynamic_fast.arn,
           aws_sqs_queue.scraping_tasks_dlq_dynamic.arn
         ]
       },
@@ -177,6 +217,16 @@ output "sqs_queue_url_static" {
 output "sqs_queue_url_dynamic" {
   description = "URL de la cola SQS dinámica para 02-secret.yaml"
   value       = aws_sqs_queue.scraping_tasks_dynamic.url
+}
+
+output "sqs_queue_url_static_fast" {
+  description = "URL de la cola SQS prioritaria estática (fast_batch) para 02-secret.yaml"
+  value       = aws_sqs_queue.scraping_tasks_static_fast.url
+}
+
+output "sqs_queue_url_dynamic_fast" {
+  description = "URL de la cola SQS prioritaria dinámica (fast_batch) para 02-secret.yaml"
+  value       = aws_sqs_queue.scraping_tasks_dynamic_fast.url
 }
 
 output "scraper_access_key_id" {

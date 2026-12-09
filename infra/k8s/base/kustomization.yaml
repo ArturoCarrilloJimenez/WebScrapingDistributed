@@ -17,3 +17,4 @@ resources:
   - 07-worker-dynamic.yaml
   - 08-hpa-keda.yaml
   - 09-cronjob-compactor.yaml
+  - 10-fast-compactor.yaml

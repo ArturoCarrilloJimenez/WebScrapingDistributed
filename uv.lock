@@ -1105,9 +1105,11 @@ version = "0.1.0"
 source = { virtual = "jobs" }
 dependencies = [
     { name = "aioboto3" },
+    { name = "asyncpg" },
     { name = "pyarrow" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "redis" },
     { name = "shared" },
 ]
 
@@ -1122,9 +1124,11 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aioboto3", specifier = ">=15.5.0" },
+    { name = "asyncpg", specifier = ">=0.30.0" },
     { name = "pyarrow", specifier = ">=24.0.0" },
     { name = "pydantic", specifier = ">=2.13.4" },
     { name = "pydantic-settings", specifier = ">=2.14.1" },
+    { name = "redis", specifier = ">=5.0.0" },
     { name = "shared", editable = "shared" },
 ]
 
@@ -1650,6 +1654,7 @@ dependencies = [
     { name = "aioboto3" },
     { name = "asyncpg" },
     { name = "fastapi", extra = ["standard"] },
+    { name = "redis" },
     { name = "shared" },
 ]
 
@@ -1667,6 +1672,7 @@ requires-dist = [
     { name = "aioboto3", specifier = ">=15.5.0" },
     { name = "asyncpg", specifier = ">=0.30.0" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.135.2" },
+    { name = "redis", specifier = ">=5.0.0" },
     { name = "shared", editable = "shared" },
 ]
 

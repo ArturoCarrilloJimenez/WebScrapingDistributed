@@ -38,6 +38,13 @@ spec:
         queueURLFromEnv: SQS_QUEUE_URL
         queueLength: "60"
         awsRegion: "eu-central-1"
+    - type: aws-sqs-queue
+      authenticationRef:
+        name: keda-aws-credentials
+      metadata:
+        queueURLFromEnv: SQS_PRIORITY_QUEUE_URL
+        queueLength: "10"
+        awsRegion: "eu-central-1"
 
 ---
 
@@ -64,3 +71,34 @@ spec:
         queueURLFromEnv: SQS_QUEUE_URL
         queueLength: "5"
         awsRegion: "eu-central-1"
+    - type: aws-sqs-queue
+      authenticationRef:
+        name: keda-aws-credentials
+      metadata:
+        queueURLFromEnv: SQS_PRIORITY_QUEUE_URL
+        queueLength: "2"
+        awsRegion: "eu-central-1"
+
+---
+
+# 4. Regla de Escalado Elástico 0-a-N para el Fast Compactor (escucha Redis compaction:fast:queue)
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: fast-compactor-scaler
+  namespace: web-scraping-distributed
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: data-lake-fast-compactor
+  minReplicaCount: 0
+  maxReplicaCount: 2
+  cooldownPeriod: 30
+  pollingInterval: 5
+  triggers:
+    - type: redis
+      metadata:
+        address: redis-service.web-scraping-distributed.svc.cluster.local:6379
+        listName: compaction:fast:queue
+        listLength: "1"

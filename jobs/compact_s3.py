@@ -1,13 +1,26 @@
+import argparse
 import asyncio
 import datetime
 import json
 import os
+import signal
 import uuid
 
 import aioboto3
+import asyncpg
 from botocore.config import Config
 import pyarrow as pa
 import pyarrow.parquet as pq
+import redis.asyncio as aioredis
+from shared import (
+    DEFAULT_RUN_REDIS_TTL_SECONDS,
+    FAST_COMPACTION_QUEUE_KEY,
+    RunStatus,
+    parse_fast_compaction_payload,
+    run_error_counts_key,
+    run_failed_tasks_key,
+    run_state_key,
+)
 from shared.logging import Logger
 
 from config.settings import settings
@@ -132,11 +145,47 @@ async def get_list_of_jobs(client, bucket_name: str | None = None) -> list[str]:
         raise
 
 
+def _ensure_utc_dt(dt: datetime.datetime) -> datetime.datetime:
+    """Asegura que un datetime incluya zona horaria UTC."""
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=datetime.timezone.utc)
+
+
+def _is_recent_fast_run_key(
+    key: str,
+    last_mod: datetime.datetime,
+    now_utc: datetime.datetime,
+    ignore_active_fast_runs: bool,
+) -> bool:
+    """Ignora archivos de runs fast_batch recientes durante el CronJob batch estándar."""
+    if not ignore_active_fast_runs or "/run_id=" not in key:
+        return False
+    age_seconds = (now_utc - _ensure_utc_dt(last_mod)).total_seconds()
+    return age_seconds < settings.fast_compactor_orphan_grace_seconds
+
+
+async def _should_skip_batch_key(
+    client,
+    bucket: str,
+    job_prefix: str,
+    batch: dict,
+    now_utc: datetime.datetime,
+    ignore_active_fast_runs: bool,
+) -> bool:
+    """Determina si un objeto S3 crudo debe omitirse al listar lotes pendientes."""
+    key = batch['Key']
+    if key == job_prefix:
+        return True
+    if _is_recent_fast_run_key(key, batch['LastModified'], now_utc, ignore_active_fast_runs):
+        return True
+    return await _is_batch_compacted(client, key, bucket_name=bucket)
+
+
 async def get_list_of_batches(
     client,
     job_prefix: str,
     semaphore: asyncio.Semaphore,
-    bucket_name: str | None = None
+    bucket_name: str | None = None,
+    ignore_active_fast_runs: bool = True,
 ) -> ListOfJobs:
     bucket = bucket_name or settings.raw_s3_bucket_name
 
@@ -147,11 +196,14 @@ async def get_list_of_batches(
             total_bytes = 0
             task_dates = []
             uncompacted_batches = []
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
 
             async for page in paginator.paginate(Bucket=bucket, Prefix=job_prefix):
                 for batch in page.get('Contents', []):
-                    key = batch['Key']
-                    if key == job_prefix or await _is_batch_compacted(client, key, bucket_name=bucket):
+                    should_skip = await _should_skip_batch_key(
+                        client, bucket, job_prefix, batch, now_utc, ignore_active_fast_runs
+                    )
+                    if should_skip:
                         continue
 
                     total_tasks += 1
@@ -162,10 +214,7 @@ async def get_list_of_batches(
                     mapped.is_compacted = False
                     uncompacted_batches.append(mapped)
 
-            now_utc = datetime.datetime.now(datetime.timezone.utc)
-            last_modified = max(task_dates) if task_dates else now_utc
-            if last_modified.tzinfo is None:
-                last_modified = last_modified.replace(tzinfo=datetime.timezone.utc)
+            last_modified = _ensure_utc_dt(max(task_dates)) if task_dates else now_utc
 
             return ListOfJobs(
                 prefix=job_prefix,
@@ -198,9 +247,10 @@ async def _upload_compacted_file(
     part_idx: int,
     first_date: datetime.datetime,
     bucket_name: str | None = None
-) -> None:
+) -> str:
     """
-    Sube el archivo Parquet local al almacenamiento analítico de forma asíncrona.
+    Sube el archivo Parquet local al almacenamiento analítico de forma asíncrona
+    y retorna la clave S3 resultante.
     """
     bucket = bucket_name or settings.target_s3_bucket_name
     s3_key = (
@@ -215,6 +265,7 @@ async def _upload_compacted_file(
         Bucket=bucket,
         Key=s3_key
     )
+    return s3_key
 
 
 async def clear_job(client, job: ListOfJobs, bucket_name: str | None = None) -> None:
@@ -351,8 +402,12 @@ class JobCompactor:
         self.rows_in_current_file = 0
         self.rows_in_chunk = 0
         self.bytes_in_chunk = 0
+        self.total_rows_written = 0
+        self.uploaded_keys: list[str] = []
         self.current_chunk_buffer = {field.name: [] for field in schema}
-        self.local_file_path = os.path.join(TMP_DIR, f"compact_{job_id}_{self.part_counter}.parquet")
+        self.local_file_path = os.path.join(
+            TMP_DIR, f"compact_{job_id}_{uuid.uuid4().hex[:6]}_{self.part_counter}.parquet"
+        )
         self.writer = None
         self.first_date = None
 
@@ -428,7 +483,7 @@ class JobCompactor:
             self.writer.close()
             self.writer = None
         if self.rows_in_current_file > 0:
-            await _upload_compacted_file(
+            uploaded_key = await _upload_compacted_file(
                 self.target_client,
                 self.local_file_path,
                 self.job_id,
@@ -436,6 +491,8 @@ class JobCompactor:
                 self.first_date,
                 bucket_name=self.target_bucket
             )
+            self.uploaded_keys.append(uploaded_key)
+            self.total_rows_written += self.rows_in_current_file
             if os.path.exists(self.local_file_path):
                 os.remove(self.local_file_path)
             self.part_counter += 1
@@ -603,5 +660,446 @@ async def main():
             raise
 
 
+async def _stream_batches_into_compactor(
+    source_client,
+    source_bucket: str,
+    compactor: JobCompactor,
+    batches: list[S3BatchFile],
+) -> None:
+    """Lee en streaming los JSONL de un lote y los vuelca al JobCompactor incremental."""
+    for b_idx, batch in enumerate(batches):
+        response = await source_client.get_object(Bucket=source_bucket, Key=batch.key)
+        stream = response['Body']
+        try:
+            async for line in stream.iter_lines():
+                if not line:
+                    continue
+                parse_result = ParseResult.model_validate(json.loads(line.decode('utf-8')))
+                compactor.initialize_writer_if_needed(parse_result)
+                compactor.append_record(parse_result)
+                if compactor.should_flush_chunk():
+                    await compactor.flush_current_chunk()
+                    await compactor.check_and_perform_split(b_idx)
+        finally:
+            stream.close()
+
+
+async def compact_single_run(
+    source_client,
+    target_client,
+    job_id: str,
+    run_id: str | None = None,
+    *,
+    force: bool = True,
+    raw_bucket: str | None = None,
+    target_bucket: str | None = None,
+) -> dict:
+    """
+    Compacta de forma inmediata y selectiva un único run_id (o job_id si run_id es None)
+    sin esperar a los umbrales batch de 300 MB o 7 minutos de inactividad.
+    Escribe la salida Parquet ZSTD en la misma partición Hive estándar de job_id.
+    """
+    source_b = raw_bucket or settings.raw_s3_bucket_name
+    target_b = target_bucket or settings.target_s3_bucket_name
+    prefix = (
+        f"{settings.s3_prefix_raw_data}/job_id={job_id}/run_id={run_id}/"
+        if run_id
+        else f"{settings.s3_prefix_raw_data}/job_id={job_id}/"
+    )
+
+    job_meta = await get_list_of_batches(
+        source_client,
+        prefix,
+        asyncio.Semaphore(5),
+        bucket_name=source_b,
+        ignore_active_fast_runs=False,
+    )
+    empty_summary = {"job_id": job_id, "run_id": run_id, "parquet_files": [], "total_rows": 0}
+    if not job_meta.batches or (not force and not _is_job_eligible(job_meta)):
+        return empty_summary
+
+    compactor = JobCompactor(
+        source_client, target_client, job_meta, _get_compaction_schema(), job_id, target_bucket=target_b
+    )
+    try:
+        log.info(
+            f"Compactación rápida (force={force}) iniciada para job_id={job_id}, run_id={run_id} "
+            f"({len(job_meta.batches)} archivos crudos)."
+        )
+        await _stream_batches_into_compactor(source_client, source_b, compactor, job_meta.batches)
+        await compactor.flush_current_chunk()
+        await compactor.close_and_upload_current_file()
+
+        if compactor.part_counter == 0:
+            compactor.clean_local_file()
+            return empty_summary
+
+        if settings.delete_raw_after_compaction:
+            await clear_job(source_client, job_meta, bucket_name=source_b)
+        else:
+            await tag_batches_as_compacted(source_client, job_meta.batches, bucket_name=source_b)
+
+        log.info(
+            f"Compactación rápida completada para job_id={job_id}, run_id={run_id}: "
+            f"{compactor.total_rows_written} filas en {len(compactor.uploaded_keys)} archivo(s) Parquet ZSTD."
+        )
+        return {
+            "job_id": job_id,
+            "run_id": run_id,
+            "parquet_files": compactor.uploaded_keys,
+            "total_rows": compactor.total_rows_written,
+        }
+    except Exception as e:
+        log.error(f"Error en compact_single_run (job_id={job_id}, run_id={run_id}): {e}")
+        compactor.clean_local_file()
+        raise
+
+
+def _resolve_final_run_status(partial: bool, failed_error: str | None) -> RunStatus:
+    """Determina el estado terminal de un run fast_batch tras la compactación."""
+    if failed_error:
+        return RunStatus.FAILED
+    return RunStatus.PARTIAL_READY if partial else RunStatus.READY
+
+
+def _parse_failed_details_list(raw_failed_list: list[str] | None) -> list[dict]:
+    """Deserializa las entradas JSON de tareas fallidas almacenadas en Redis."""
+    details: list[dict] = []
+    for raw_item in raw_failed_list or []:
+        try:
+            details.append(json.loads(raw_item))
+        except Exception:
+            continue
+    return details
+
+
+async def _update_redis_and_collect_metrics(
+    redis_client: aioredis.Redis | None,
+    run_id: str,
+    final_status: RunStatus,
+    now: datetime.datetime,
+    parquet_files: list[str],
+    total_rows: int,
+) -> dict:
+    """Actualiza el hash de Redis con los resultados finales y devuelve métricas consolidadas."""
+    metrics = {
+        "succeeded": total_rows,
+        "failed": 0,
+        "started_at": None,
+        "scraping_completed_at": None,
+        "error_summary": {},
+        "failed_details": [],
+    }
+    if redis_client is None:
+        return metrics
+
+    try:
+        state_key = run_state_key(run_id)
+        pipe = redis_client.pipeline()
+        pipe.hset(
+            state_key,
+            mapping={
+                "status": final_status.value,
+                "compacted_at": now.isoformat(),
+                "parquet_files": json.dumps(parquet_files),
+                "total_rows_compacted": str(total_rows),
+            },
+        )
+        pipe.expire(state_key, DEFAULT_RUN_REDIS_TTL_SECONDS)
+        pipe.hgetall(state_key)
+        pipe.hgetall(run_error_counts_key(run_id))
+        pipe.lrange(run_failed_tasks_key(run_id), 0, -1)
+        _, _, raw_state, raw_err_counts, raw_failed_list = await pipe.execute()
+
+        if raw_state:
+            metrics["succeeded"] = int(raw_state.get("succeeded", total_rows) or total_rows)
+            metrics["failed"] = int(raw_state.get("failed", 0) or 0)
+            if raw_state.get("started_at"):
+                metrics["started_at"] = datetime.datetime.fromisoformat(raw_state["started_at"])
+            if raw_state.get("scraping_completed_at"):
+                metrics["scraping_completed_at"] = datetime.datetime.fromisoformat(
+                    raw_state["scraping_completed_at"]
+                )
+        if raw_err_counts:
+            metrics["error_summary"] = {str(k): int(v) for k, v in raw_err_counts.items()}
+        metrics["failed_details"] = _parse_failed_details_list(raw_failed_list)
+    except Exception as e:
+        log.warning(f"No se pudo actualizar estado final en Redis para run '{run_id}': {e}")
+
+    return metrics
+
+
+async def _update_postgres_run_final_state(
+    pg_pool: asyncpg.Pool | None,
+    run_id: str,
+    final_status: RunStatus,
+    metrics: dict,
+    now: datetime.datetime,
+    parquet_files: list[str],
+    total_rows: int,
+) -> None:
+    """Persiste el estado terminal y las rutas Parquet del run en PostgreSQL."""
+    if pg_pool is None:
+        return
+
+    query = """
+    UPDATE scraping_runs
+    SET status = $2,
+        succeeded_tasks = GREATEST($3, succeeded_tasks),
+        failed_tasks = GREATEST($4, failed_tasks),
+        started_at = COALESCE($5, started_at),
+        scraping_completed_at = COALESCE($6, scraping_completed_at),
+        compacted_at = $7,
+        parquet_files = $8::jsonb,
+        total_rows_compacted = $9,
+        error_summary = CASE WHEN $10::jsonb <> '{}'::jsonb THEN $10::jsonb ELSE error_summary END,
+        failed_tasks_details = CASE WHEN $11::jsonb <> '[]'::jsonb THEN $11::jsonb ELSE failed_tasks_details END,
+        updated_at = NOW()
+    WHERE run_id = $1;
+    """
+    try:
+        async with pg_pool.acquire() as conn:
+            await conn.execute(
+                query,
+                run_id,
+                final_status.value,
+                metrics["succeeded"],
+                metrics["failed"],
+                metrics["started_at"],
+                metrics["scraping_completed_at"],
+                now,
+                json.dumps(parquet_files),
+                total_rows,
+                json.dumps(metrics["error_summary"]),
+                json.dumps(metrics["failed_details"]),
+            )
+    except Exception as e:
+        log.error(f"No se pudo actualizar scraping_runs en PostgreSQL para run '{run_id}': {e}")
+
+
+async def _finalize_fast_run_state(
+    *,
+    run_id: str,
+    job_id: str,
+    partial: bool,
+    parquet_files: list[str],
+    total_rows: int,
+    redis_client: aioredis.Redis | None = None,
+    pg_pool: asyncpg.Pool | None = None,
+    failed_error: str | None = None,
+) -> RunStatus:
+    """
+    Actualiza el estado final del run en Redis y PostgreSQL (READY / PARTIAL_READY / FAILED)
+    con los archivos Parquet generados y contadores definitivos.
+    """
+    now = datetime.datetime.now(datetime.timezone.utc)
+    final_status = _resolve_final_run_status(partial, failed_error)
+    metrics = await _update_redis_and_collect_metrics(
+        redis_client, run_id, final_status, now, parquet_files, total_rows
+    )
+    await _update_postgres_run_final_state(
+        pg_pool, run_id, final_status, metrics, now, parquet_files, total_rows
+    )
+    log.info(
+        f"Run '{run_id}' (job='{job_id}') finalizado con estado [{final_status.value}] "
+        f"| parquet_files={len(parquet_files)} | rows={total_rows}."
+    )
+    return final_status
+
+
+async def _connect_fast_daemon_pg_pool() -> asyncpg.Pool | None:
+    """Inicializa el pool PostgreSQL para el Fast Compactor de forma tolerante a fallos."""
+    try:
+        pool = await asyncpg.create_pool(
+            host=settings.postgres_host,
+            port=settings.postgres_port,
+            user=settings.postgres_user,
+            password=settings.postgres_password,
+            database=settings.postgres_db,
+            min_size=1,
+            max_size=4,
+            command_timeout=10,
+        )
+        log.info("Fast Compactor conectado a PostgreSQL.")
+        return pool
+    except Exception as e:
+        log.warning(f"Fast Compactor sin conexión inicial a PostgreSQL (solo actualizará Redis): {e}")
+        return None
+
+
+async def _process_fast_daemon_item(
+    raw_client,
+    target_client,
+    redis_client: aioredis.Redis,
+    pg_pool: asyncpg.Pool | None,
+    raw_payload: str | bytes,
+) -> None:
+    """Procesa un único mensaje de compactación rápida extraído de Redis."""
+    msg = parse_fast_compaction_payload(raw_payload)
+    run_id = msg["run_id"]
+    job_id = msg["job_id"]
+    partial = msg["partial"]
+
+    if partial and settings.fast_compactor_partial_flush_grace_seconds > 0:
+        await asyncio.sleep(settings.fast_compactor_partial_flush_grace_seconds)
+
+    try:
+        summary = await compact_single_run(
+            raw_client,
+            target_client,
+            job_id=job_id,
+            run_id=run_id,
+            force=True,
+            raw_bucket=settings.raw_s3_bucket_name,
+            target_bucket=settings.target_s3_bucket_name,
+        )
+        await _finalize_fast_run_state(
+            run_id=run_id,
+            job_id=job_id,
+            partial=partial,
+            parquet_files=summary["parquet_files"],
+            total_rows=summary["total_rows"],
+            redis_client=redis_client,
+            pg_pool=pg_pool,
+        )
+    except Exception as compact_err:
+        log.error(f"Fallo compactando run fast_batch '{run_id}' (job='{job_id}'): {compact_err}")
+        await _finalize_fast_run_state(
+            run_id=run_id,
+            job_id=job_id,
+            partial=partial,
+            parquet_files=[],
+            total_rows=0,
+            redis_client=redis_client,
+            pg_pool=pg_pool,
+            failed_error=str(compact_err),
+        )
+
+
+def _register_stop_signals(stop_event: asyncio.Event) -> None:
+    """Registra manejadores SIGINT/SIGTERM para parada ordenada del daemon."""
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+
+async def run_fast_daemon() -> None:
+    """
+    Modo demonio ligero (gestionado por KEDA desde 0 réplicas) que escucha
+    compaction:fast:queue en Redis y compacta cada run fast_batch al instante.
+    """
+    log.info("Iniciando Fast Compactor Daemon (escuchando Redis compaction:fast:queue)...")
+    stop_event = asyncio.Event()
+    _register_stop_signals(stop_event)
+
+    redis_client = aioredis.Redis(
+        host=settings.redis_host,
+        port=settings.redis_port,
+        password=settings.redis_password or None,
+        db=settings.redis_db,
+        decode_responses=True,
+    )
+    pg_pool = await _connect_fast_daemon_pg_pool()
+
+    raw_ctx = _get_client(
+        endpoint_url=settings.raw_s3_endpoint_url,
+        region=settings.raw_s3_region,
+        access_key=settings.raw_s3_access_key_id,
+        secret_key=settings.raw_s3_secret_access_key,
+    )
+    target_ctx = _get_client(
+        endpoint_url=settings.target_s3_endpoint_url,
+        region=settings.target_s3_region,
+        access_key=settings.target_s3_access_key_id,
+        secret_key=settings.target_s3_secret_access_key,
+    )
+
+    try:
+        async with raw_ctx as raw_client, target_ctx as target_client:
+            while not stop_event.is_set():
+                try:
+                    item = await redis_client.blpop(
+                        FAST_COMPACTION_QUEUE_KEY,
+                        timeout=settings.fast_compactor_blpop_timeout,
+                    )
+                    if not item:
+                        continue
+                    await _process_fast_daemon_item(
+                        raw_client, target_client, redis_client, pg_pool, item[1]
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as loop_err:
+                    log.error(f"Error en bucle de Fast Compactor Daemon: {loop_err}")
+                    await asyncio.sleep(2.0)
+    finally:
+        await redis_client.aclose()
+        if pg_pool is not None:
+            await pg_pool.close()
+        log.info("Fast Compactor Daemon detenido limpiamente.")
+
+
+async def run_single_job_cli(job_id: str, run_id: str | None, force: bool) -> None:
+    """Ejecuta compactación puntual para un job_id / run_id desde CLI."""
+    raw_ctx = _get_client(
+        endpoint_url=settings.raw_s3_endpoint_url,
+        region=settings.raw_s3_region,
+        access_key=settings.raw_s3_access_key_id,
+        secret_key=settings.raw_s3_secret_access_key,
+    )
+    target_ctx = _get_client(
+        endpoint_url=settings.target_s3_endpoint_url,
+        region=settings.target_s3_region,
+        access_key=settings.target_s3_access_key_id,
+        secret_key=settings.target_s3_secret_access_key,
+    )
+    async with raw_ctx as raw_client, target_ctx as target_client:
+        await compact_single_run(
+            raw_client,
+            target_client,
+            job_id=job_id,
+            run_id=run_id,
+            force=force,
+            raw_bucket=settings.raw_s3_bucket_name,
+            target_bucket=settings.target_s3_bucket_name,
+        )
+
+
+def _parse_cli_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Compactador S3 Data Lake (Batch y Fast-Batch)")
+    parser.add_argument(
+        "--fast-daemon",
+        action="store_true",
+        help="Ejecuta el listener reactivo sobre Redis compaction:fast:queue para runs fast_batch.",
+    )
+    parser.add_argument(
+        "--job-id",
+        type=str,
+        default=None,
+        help="Compacta únicamente el job_id especificado.",
+    )
+    parser.add_argument(
+        "--run-id",
+        type=str,
+        default=None,
+        help="Opcional junto a --job-id: compacta únicamente el prefijo run_id=... especificado.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Omite los umbrales batch de tamaño (300 MB) e inactividad (7 min).",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    cli_args = _parse_cli_args()
+    if cli_args.fast_daemon:
+        asyncio.run(run_fast_daemon())
+    elif cli_args.job_id:
+        asyncio.run(run_single_job_cli(cli_args.job_id, cli_args.run_id, cli_args.force))
+    else:
+        asyncio.run(main())

@@ -3,7 +3,7 @@ from pydantic import BaseModel, HttpUrl, Field, field_validator, ConfigDict, mod
 from uuid import uuid4
 import re
 
-from shared import ParserType, ParserValidatedMixin
+from shared import ParserType, ParserValidatedMixin, ExecutionMode
 
 
 class TaskModel(BaseModel, ParserValidatedMixin):
@@ -43,7 +43,24 @@ class BulkTaskRequest(BaseModel):
 
     job_id: Optional[str] = Field(
         default_factory=lambda: f"job-{uuid4().hex[:8]}",
-        description="ID de la misión alfanumérico.",
+        description="ID del dataset/misión alfanumérico (reutilizable entre días y ejecuciones).",
+    )
+
+    run_id: Optional[str] = Field(
+        default=None,
+        description="ID único de esta ejecución concreta (opcional; se autogenera si no se especifica).",
+    )
+
+    execution_mode: ExecutionMode = Field(
+        default=ExecutionMode.BATCH,
+        description="Modo de ejecución: 'batch' (alto volumen) o 'fast_batch' (baja latencia prioritaria).",
+    )
+
+    deadline_seconds: Optional[int] = Field(
+        default=None,
+        ge=30,
+        le=3600,
+        description="Tiempo límite en segundos para cerrar automáticamente un run fast_batch (por defecto 300s).",
     )
 
     tasks: List[TaskModel] = Field(
@@ -60,4 +77,11 @@ class BulkTaskRequest(BaseModel):
     def validate_job_id(cls, v: str) -> str:
         if v and not re.match(r"^[a-zA-Z0-9\-_]+$", v):
             raise ValueError("job_id contiene caracteres no permitidos")
+        return v
+
+    @field_validator("run_id")
+    @classmethod
+    def validate_run_id(cls, v: Optional[str]) -> Optional[str]:
+        if v and not re.match(r"^[a-zA-Z0-9\-_.:]+$", v):
+            raise ValueError("run_id contiene caracteres no permitidos")
         return v
