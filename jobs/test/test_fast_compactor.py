@@ -209,7 +209,7 @@ class _AsyncCtxMock:
 
 
 @pytest.mark.asyncio
-async def test_finalize_fast_run_state_updates_postgres_and_handles_failed(s3_mock):
+async def test_finalize_fast_run_state_updates_postgres_and_handles_failed(s3_mock, monkeypatch):
     """Cubre actualización en PostgreSQL, estado FAILED y flujo de _process_fast_daemon_item."""
     from unittest.mock import AsyncMock, MagicMock
 
@@ -241,8 +241,8 @@ async def test_finalize_fast_run_state_updates_postgres_and_handles_failed(s3_mo
     assert st_fail == RunStatus.FAILED
     conn.execute.assert_awaited_once()
 
-    # _process_fast_daemon_item con run vacío en S3 -> READY con 0 filas
-    settings.fast_compactor_partial_flush_grace_seconds = 0.0
+    # _process_fast_daemon_item con run vacío en S3 -> PARTIAL_READY con 0 filas
+    monkeypatch.setattr(settings, "fast_compactor_partial_flush_grace_seconds", 0.0)
     async with _get_client() as client:
         await _process_fast_daemon_item(
             client,
@@ -252,6 +252,65 @@ async def test_finalize_fast_run_state_updates_postgres_and_handles_failed(s3_mo
             json.dumps({"run_id": "run-empty", "job_id": "bancos-noticias", "partial": True}),
         )
     assert fake_redis.store["run:run-empty:state"]["status"] == "PARTIAL_READY"
+
+
+@pytest.mark.asyncio
+async def test_compact_single_run_edge_cases_and_daemon_cancellation(s3_mock, monkeypatch):
+    """Cubre force=False, delete_raw=False, run_fast_daemon con CancelledError y run_single_job_cli."""
+    from unittest.mock import AsyncMock, MagicMock
+    import compact_s3
+
+    job_id = "bancos-edge"
+    raw_key = f"{settings.s3_prefix_raw_data}/job_id={job_id}/part-1.jsonl"
+    s3_mock.put_object(
+        Bucket="test-bucket",
+        Key=raw_key,
+        Body=(_build_jsonl_line("t-edge", job_id, None) + "\n").encode("utf-8"),
+    )
+
+    async with _get_client() as client:
+        # force=False sobre archivo pequeño -> omitido
+        skipped = await compact_single_run(
+            client, client, job_id=job_id, run_id=None, force=False,
+            raw_bucket="test-bucket", target_bucket="test-bucket",
+        )
+        assert skipped["total_rows"] == 0
+
+        # delete_raw_after_compaction=False -> etiqueta compacted=true en vez de borrar
+        monkeypatch.setattr(settings, "delete_raw_after_compaction", False)
+        tagged = await compact_single_run(
+            client, client, job_id=job_id, run_id=None, force=True,
+            raw_bucket="test-bucket", target_bucket="test-bucket",
+        )
+        assert tagged["total_rows"] == 1
+
+    # run_single_job_cli
+    await compact_s3.run_single_job_cli(job_id=job_id, run_id=None, force=True)
+
+    # run_fast_daemon: procesa un mensaje y re-lanza CancelledError limpiamente
+    fake_redis = MagicMock()
+    fake_redis.blpop = AsyncMock(
+        side_effect=[
+            (
+                "compaction:fast:queue",
+                json.dumps({"run_id": "run-d1", "job_id": job_id, "partial": False}),
+            ),
+            asyncio.CancelledError(),
+        ]
+    )
+    fake_redis.pipeline = MagicMock(return_value=_MiniRedisPipe({}))
+    fake_redis.aclose = AsyncMock()
+
+    monkeypatch.setattr(compact_s3.aioredis, "Redis", MagicMock(return_value=fake_redis))
+    monkeypatch.setattr(
+        compact_s3.asyncpg,
+        "create_pool",
+        AsyncMock(side_effect=ConnectionError("PG disabled in test")),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await compact_s3.run_fast_daemon()
+    fake_redis.aclose.assert_awaited_once()
 
 
 def test_parse_cli_args_modes(monkeypatch):

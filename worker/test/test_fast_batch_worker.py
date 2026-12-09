@@ -272,4 +272,35 @@ async def test_worker_run_reporter_records_success_and_failure_via_lua():
     await reporter.report_failed_task(t_no_run, category="NOT_FOUND", message="404")
     assert lua_callable.await_count == 2
 
+    # Errores de Redis en report_succeeded_batch y report_failed_task se capturan sin romper worker
+    fake_redis.register_script = MagicMock(side_effect=ConnectionError("Redis down"))
+    reporter_err = WorkerRunReporter(redis_client=fake_redis)
+    await reporter_err.report_succeeded_batch([t1])
+    await reporter_err.report_failed_task(t2, category="TIMEOUT", message="err")
+
     await reporter.close()
+
+
+@pytest.mark.asyncio
+async def test_priority_consumer_acknowledge_and_batch_heartbeat():
+    """Cubre acknowledge individual, batch vacío y heartbeat hacia cola batch."""
+    priority_adapter = MagicMock()
+    priority_adapter.queue_url = "https://sqs/fast"
+    priority_adapter.acknowledge = AsyncMock()
+    batch_adapter = MagicMock()
+    batch_adapter.queue_url = "https://sqs/batch"
+    batch_adapter.acknowledge = AsyncMock()
+    batch_adapter.heartbeat = AsyncMock()
+
+    fast_t = _make_task("f-ack", queue_url=priority_adapter.queue_url)
+    batch_t = _make_task("b-ack", mode=ExecutionMode.BATCH, queue_url=batch_adapter.queue_url)
+
+    consumer = PrioritySQSConsumer(priority_consumer=priority_adapter, batch_consumer=batch_adapter)
+    await consumer.acknowledge_batch([])
+    await consumer.acknowledge(fast_t)
+    await consumer.acknowledge(batch_t)
+    await consumer.heartbeat(batch_t, visibility_timeout=15)
+
+    priority_adapter.acknowledge.assert_awaited_once_with(fast_t)
+    batch_adapter.acknowledge.assert_awaited_once_with(batch_t)
+    batch_adapter.heartbeat.assert_awaited_once_with(batch_t, visibility_timeout=15)

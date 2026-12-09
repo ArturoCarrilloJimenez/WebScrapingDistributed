@@ -382,3 +382,64 @@ async def test_run_tracking_service_lazy_deadline_and_redis_fallback():
     hist = await tracker.list_job_runs("bancos-noticias")
     assert hist.total == 1
     await tracker.close()
+
+
+@pytest.mark.asyncio
+async def test_run_tracking_helpers_and_postgres_error_resilience():
+    """Cubre helpers de parseo Redis, limpieza ZSET huérfano y fallos de conexión en Postgres."""
+    from scraping.services.run_tracking_service import (
+        _parse_iso_dt,
+        _resolve_error_summary,
+        _resolve_failed_details,
+        _resolve_parquet_files,
+        _resolve_redis_status,
+    )
+    from infrastructure.database.run_repository import RunStateInput, build_run_state_from_fields
+
+    assert _parse_iso_dt(None) is None
+    assert _parse_iso_dt("not-a-date") is None
+    assert _parse_iso_dt("2026-12-09T09:00:00") is not None
+
+    assert _resolve_redis_status(RunStatus.RUNNING, None) == RunStatus.RUNNING
+    assert _resolve_redis_status(RunStatus.RUNNING, "INVALID") == RunStatus.RUNNING
+    assert _resolve_redis_status(RunStatus.READY, "QUEUED") == RunStatus.READY
+    assert _resolve_parquet_files([], "{bad-json") == []
+    assert _resolve_error_summary({"A": 1}, {"B": "not-int"}) == {"A": 1}
+    assert _resolve_failed_details([], ["{bad-json"]) == []
+
+    # ZSET con run_id inexistente -> se limpia con zrem
+    repo = PostgresRunRepository(pool=None)
+    fake_redis = FakeRedisClient()
+    fake_redis.store["runs:fast:deadlines"] = {"run-ghost": 1.0}
+    tracker = RunTrackingService(repository=repo, redis_client=fake_redis)
+    assert await tracker.check_and_expire_deadlines() == 0
+    assert "run-ghost" not in fake_redis.store["runs:fast:deadlines"]
+
+    # Pool que falla en todas las consultas -> PostgresRunRepository degrada sin romper
+    broken_conn = MagicMock()
+    broken_conn.execute = AsyncMock(side_effect=RuntimeError("PG down"))
+    broken_conn.fetchrow = AsyncMock(side_effect=RuntimeError("PG down"))
+    broken_conn.fetch = AsyncMock(side_effect=RuntimeError("PG down"))
+    broken_pool = MagicMock()
+    broken_pool.acquire = MagicMock(return_value=_AsyncCtxMock(broken_conn))
+
+    pg_repo = PostgresRunRepository(pool=broken_pool)
+    await pg_repo.ensure_schema()
+    sample = build_run_state_from_fields(
+        RunStateInput(
+            run_id="run-err",
+            job_id="j1",
+            execution_mode=ExecutionMode.BATCH,
+            status=RunStatus.QUEUED,
+            total_tasks=1,
+            succeeded=0,
+            failed=0,
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    await pg_repo.create_run(sample)
+    assert await pg_repo.get_by_run_id("run-err") is not None
+    assert await pg_repo.list_by_job_id("j1") == []
+    await pg_repo.update_run_state(sample)
+    assert await pg_repo.transition_status_if_active("run-err", RunStatus.RUNNING) is False
+    assert await pg_repo.list_expired_fast_runs(datetime.now(timezone.utc)) == []
