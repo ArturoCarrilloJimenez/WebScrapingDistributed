@@ -9,6 +9,7 @@ import redis.asyncio as aioredis
 from config.settings import settings
 from infrastructure.database.run_repository import (
     RunRepositoryInterface,
+    RunStateInput,
     build_run_state_from_fields,
 )
 from shared import (
@@ -43,6 +44,53 @@ _STATUS_RANK: Dict[RunStatus, int] = {
 }
 
 
+def _resolve_redis_status(current: RunStatus, raw_status: Optional[str]) -> RunStatus:
+    """Resuelve el estado más avanzado entre PostgreSQL y Redis sin retrocesos."""
+    if not raw_status:
+        return current
+    try:
+        candidate = RunStatus(raw_status)
+    except ValueError:
+        return current
+    return candidate if _STATUS_RANK.get(candidate, 0) >= _STATUS_RANK.get(current, 0) else current
+
+
+def _resolve_parquet_files(existing: List[str], raw_json: Optional[str]) -> List[str]:
+    """Extrae la lista de claves Parquet desde Redis cuando aún no está en PostgreSQL."""
+    if existing or not raw_json:
+        return list(existing)
+    try:
+        parsed = json.loads(raw_json)
+        return [str(x) for x in parsed] if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def _resolve_error_summary(existing: Dict[str, int], raw_counts: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """Fusiona el conteo agregado de errores por categoría."""
+    summary = dict(existing)
+    for cat, cnt in (raw_counts or {}).items():
+        try:
+            summary[str(cat)] = max(summary.get(str(cat), 0), int(cnt))
+        except Exception:
+            continue
+    return summary
+
+
+def _resolve_failed_details(
+    existing: List[FailedTaskDetail],
+    raw_list: Optional[List[str]],
+) -> List[FailedTaskDetail]:
+    """Deserializa el detalle de tareas fallidas almacenado en Redis."""
+    if not raw_list or len(raw_list) <= len(existing):
+        return list(existing)
+    parsed: List[FailedTaskDetail] = []
+    for raw_item in raw_list:
+        try:
+            parsed.append(FailedTaskDetail.model_validate_json(raw_item))
+        except Exception:
+            continue
+    return parsed or list(existing)
 def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
     """Convierte un string ISO-8601 a datetime con zona UTC si no está vacío."""
     if not value:
@@ -121,24 +169,22 @@ class RunTrackingService:
         compacted_prefix = f"{settings.s3_prefix_compacted_data}/job_id={job_id}/"
 
         run_state = build_run_state_from_fields(
-            run_id=run_id,
-            job_id=job_id,
-            execution_mode=execution_mode,
-            status=RunStatus.QUEUED,
-            total_tasks=total_tasks,
-            succeeded=0,
-            failed=0,
-            created_at=now,
-            deadline_at=deadline_at,
-            raw_bucket=settings.raw_s3_bucket_name,
-            raw_prefix=raw_prefix,
-            target_bucket=settings.target_s3_bucket_name,
-            compacted_prefix=compacted_prefix,
-            parquet_files=[],
-            total_rows_compacted=0,
-            error_summary={},
-            failed_tasks_details=[],
-            context=context or {},
+            RunStateInput(
+                run_id=run_id,
+                job_id=job_id,
+                execution_mode=execution_mode,
+                status=RunStatus.QUEUED,
+                total_tasks=total_tasks,
+                succeeded=0,
+                failed=0,
+                created_at=now,
+                deadline_at=deadline_at,
+                raw_bucket=settings.raw_s3_bucket_name,
+                raw_prefix=raw_prefix,
+                target_bucket=settings.target_s3_bucket_name,
+                compacted_prefix=compacted_prefix,
+                context=context or {},
+            )
         )
 
         # 1. Persistir en PostgreSQL (valida unicidad de run_id)
@@ -196,82 +242,44 @@ class RunTrackingService:
         if not raw_state:
             return run
 
-        redis_status_str = raw_state.get("status")
-        redis_status = run.status
-        if redis_status_str:
-            try:
-                candidate = RunStatus(redis_status_str)
-                if _STATUS_RANK.get(candidate, 0) >= _STATUS_RANK.get(run.status, 0):
-                    redis_status = candidate
-            except ValueError:
-                pass
-
+        redis_status = _resolve_redis_status(run.status, raw_state.get("status"))
         succeeded = max(run.progress.succeeded, int(raw_state.get("succeeded", 0) or 0))
         failed = max(run.progress.failed, int(raw_state.get("failed", 0) or 0))
-
-        started_at = run.timing.started_at or _parse_iso_dt(raw_state.get("started_at"))
-        scraping_completed_at = run.timing.scraping_completed_at or _parse_iso_dt(
-            raw_state.get("scraping_completed_at")
-        )
-        compacted_at = run.timing.compacted_at or _parse_iso_dt(raw_state.get("compacted_at"))
-
-        parquet_files = list(run.storage.parquet_files)
-        if not parquet_files and raw_state.get("parquet_files"):
-            try:
-                parsed_pf = json.loads(raw_state["parquet_files"])
-                if isinstance(parsed_pf, list):
-                    parquet_files = [str(x) for x in parsed_pf]
-            except Exception:
-                pass
-
+        parquet_files = _resolve_parquet_files(run.storage.parquet_files, raw_state.get("parquet_files"))
         total_rows_compacted = max(
             run.storage.total_rows_compacted,
             int(raw_state.get("total_rows_compacted", 0) or 0),
         )
 
-        error_summary = dict(run.errors.by_category)
-        for cat, cnt in (raw_err_counts or {}).items():
-            try:
-                error_summary[str(cat)] = max(error_summary.get(str(cat), 0), int(cnt))
-            except Exception:
-                continue
-
-        failed_details = list(run.errors.failed_tasks)
-        if raw_failed_list and len(raw_failed_list) > len(failed_details):
-            parsed_details: List[FailedTaskDetail] = []
-            for raw_item in raw_failed_list:
-                try:
-                    parsed_details.append(FailedTaskDetail.model_validate_json(raw_item))
-                except Exception:
-                    continue
-            if parsed_details:
-                failed_details = parsed_details
-
         merged = build_run_state_from_fields(
-            run_id=run.run_id,
-            job_id=run.job_id,
-            execution_mode=run.execution_mode,
-            status=redis_status,
-            total_tasks=run.progress.total_tasks,
-            succeeded=succeeded,
-            failed=failed,
-            created_at=run.timing.created_at,
-            started_at=started_at,
-            scraping_completed_at=scraping_completed_at,
-            compacted_at=compacted_at,
-            deadline_at=run.timing.deadline_at,
-            raw_bucket=run.storage.raw_bucket,
-            raw_prefix=run.storage.raw_prefix,
-            target_bucket=run.storage.target_bucket,
-            compacted_prefix=run.storage.compacted_prefix,
-            parquet_files=parquet_files,
-            total_rows_compacted=total_rows_compacted,
-            error_summary=error_summary,
-            failed_tasks_details=failed_details,
-            context=run.context,
+            RunStateInput(
+                run_id=run.run_id,
+                job_id=run.job_id,
+                execution_mode=run.execution_mode,
+                status=redis_status,
+                total_tasks=run.progress.total_tasks,
+                succeeded=succeeded,
+                failed=failed,
+                created_at=run.timing.created_at,
+                started_at=run.timing.started_at or _parse_iso_dt(raw_state.get("started_at")),
+                scraping_completed_at=(
+                    run.timing.scraping_completed_at
+                    or _parse_iso_dt(raw_state.get("scraping_completed_at"))
+                ),
+                compacted_at=run.timing.compacted_at or _parse_iso_dt(raw_state.get("compacted_at")),
+                deadline_at=run.timing.deadline_at,
+                raw_bucket=run.storage.raw_bucket,
+                raw_prefix=run.storage.raw_prefix,
+                target_bucket=run.storage.target_bucket,
+                compacted_prefix=run.storage.compacted_prefix,
+                parquet_files=parquet_files,
+                total_rows_compacted=total_rows_compacted,
+                error_summary=_resolve_error_summary(run.errors.by_category, raw_err_counts),
+                failed_tasks_details=_resolve_failed_details(run.errors.failed_tasks, raw_failed_list),
+                context=run.context,
+            )
         )
 
-        # Persistir cambios de progreso o estado detectados en Redis hacia PostgreSQL
         if (
             merged.status != run.status
             or merged.progress.succeeded != run.progress.succeeded

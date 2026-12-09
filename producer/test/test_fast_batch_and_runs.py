@@ -253,3 +253,132 @@ async def test_run_tracking_service_merges_redis_state_and_expires_deadline():
     assert state.progress.succeeded == 8
     assert state.progress.pending == 2
     assert state.errors.by_category == {"TIMEOUT": 1}
+
+
+@pytest.mark.asyncio
+async def test_get_run_status_returns_404_for_unknown_run(async_client, sqs_mock):
+    """GET /v1/scraping/runs/{run_id} devuelve 404 cuando el run no existe."""
+    resp = await async_client.get("/v1/scraping/runs/run-inexistente")
+    assert resp.status_code == 404
+
+
+class _AsyncCtxMock:
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def __aenter__(self):
+        return self._conn
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+def _make_pg_row(run_id: str = "run-pg-1", status: str = "RUNNING") -> dict:
+    now = datetime.now(timezone.utc)
+    return {
+        "run_id": run_id,
+        "job_id": "bancos-noticias",
+        "execution_mode": "fast_batch",
+        "status": status,
+        "total_tasks": 10,
+        "succeeded_tasks": 4,
+        "failed_tasks": 1,
+        "created_at": now,
+        "started_at": now,
+        "scraping_completed_at": None,
+        "compacted_at": None,
+        "deadline_at": now + timedelta(minutes=5),
+        "raw_bucket": "scraping-data-lake",
+        "raw_prefix": f"raw-data/job_id=bancos-noticias/run_id={run_id}/",
+        "target_bucket": "scraping-data-lake",
+        "compacted_prefix": "compacted-data/job_id=bancos-noticias/",
+        "parquet_files": '["compacted-data/p.parquet"]',
+        "total_rows_compacted": 4,
+        "error_summary": '{"TIMEOUT": 1}',
+        "failed_tasks_details": json.dumps(
+            [{"task_id": "t-1", "url": "https://x.com", "category": "TIMEOUT", "message": "t/o"}]
+        ),
+        "context": '{"env": "prod"}',
+    }
+
+
+@pytest.mark.asyncio
+async def test_postgres_run_repository_with_mock_pool():
+    """Cubre todas las operaciones SQL de PostgresRunRepository con un pool mockeado."""
+    import asyncpg
+    from infrastructure.database.run_repository import RunStateInput, build_run_state_from_fields
+
+    conn = MagicMock()
+    conn.execute = AsyncMock(return_value="UPDATE 1")
+    conn.fetchrow = AsyncMock(return_value=_make_pg_row())
+    conn.fetch = AsyncMock(return_value=[_make_pg_row()])
+
+    pool = MagicMock()
+    pool.acquire = MagicMock(return_value=_AsyncCtxMock(conn))
+
+    repo = PostgresRunRepository(pool=pool)
+    await repo.ensure_schema()
+    conn.execute.assert_awaited_once()
+
+    sample_run = build_run_state_from_fields(
+        RunStateInput(
+            run_id="run-pg-1",
+            job_id="bancos-noticias",
+            execution_mode=ExecutionMode.FAST_BATCH,
+            status=RunStatus.QUEUED,
+            total_tasks=10,
+            succeeded=0,
+            failed=0,
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    created = await repo.create_run(sample_run)
+    assert created.run_id == "run-pg-1"
+
+    fetched = await repo.get_by_run_id("run-pg-1")
+    assert fetched is not None
+    assert fetched.storage.parquet_files == ["compacted-data/p.parquet"]
+    assert fetched.errors.failed_tasks[0].task_id == "t-1"
+
+    listed = await repo.list_by_job_id("bancos-noticias", limit=5)
+    assert len(listed) == 1
+
+    await repo.update_run_state(fetched)
+    assert await repo.transition_status_if_active("run-pg-1", RunStatus.COMPACTING_PARTIAL) is True
+
+    expired = await repo.list_expired_fast_runs(datetime.now(timezone.utc))
+    assert len(expired) == 1
+
+    # UniqueViolationError debe traducirse en ValueError (HTTP 409)
+    conn.execute = AsyncMock(side_effect=asyncpg.UniqueViolationError("duplicate"))
+    with pytest.raises(ValueError):
+        await repo.create_run(sample_run)
+
+
+@pytest.mark.asyncio
+async def test_run_tracking_service_lazy_deadline_and_redis_fallback():
+    """Cubre expiración perezosa en get_run_state, list_job_runs y fallback si Redis falla."""
+    repo = PostgresRunRepository(pool=None)
+    broken_redis = MagicMock()
+    broken_redis.pipeline = MagicMock(side_effect=ConnectionError("Redis offline"))
+    broken_redis.register_script = MagicMock(side_effect=ConnectionError("Redis offline"))
+    broken_redis.zrangebyscore = AsyncMock(side_effect=ConnectionError("Redis offline"))
+    broken_redis.aclose = AsyncMock()
+
+    tracker = RunTrackingService(repository=repo, redis_client=broken_redis)
+    past = datetime.now(timezone.utc) - timedelta(seconds=10)
+    await tracker.initialize_run(
+        run_id="run-lazy-exp",
+        job_id="bancos-noticias",
+        execution_mode=ExecutionMode.FAST_BATCH,
+        total_tasks=5,
+        deadline_at=past,
+    )
+
+    state = await tracker.get_run_state("run-lazy-exp")
+    assert state is not None
+    assert state.status == RunStatus.COMPACTING_PARTIAL
+
+    hist = await tracker.list_job_runs("bancos-noticias")
+    assert hist.total == 1
+    await tracker.close()

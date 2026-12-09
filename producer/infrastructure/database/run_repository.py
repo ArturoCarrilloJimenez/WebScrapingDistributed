@@ -1,6 +1,7 @@
 """Repositorio asíncrono en PostgreSQL para el registro persistente de ejecuciones (runs)."""
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 from typing import Any, Dict, List, Optional
@@ -67,108 +68,108 @@ def _parse_json_field(value: Any, default: Any) -> Any:
     return value
 
 
-def build_run_state_from_fields(
-    *,
-    run_id: str,
-    job_id: str,
-    execution_mode: ExecutionMode,
-    status: RunStatus,
-    total_tasks: int,
-    succeeded: int,
-    failed: int,
-    created_at: datetime,
-    started_at: Optional[datetime] = None,
-    scraping_completed_at: Optional[datetime] = None,
-    compacted_at: Optional[datetime] = None,
-    deadline_at: Optional[datetime] = None,
-    raw_bucket: Optional[str] = None,
-    raw_prefix: Optional[str] = None,
-    target_bucket: Optional[str] = None,
-    compacted_prefix: Optional[str] = None,
-    parquet_files: Optional[List[str]] = None,
-    total_rows_compacted: int = 0,
-    error_summary: Optional[Dict[str, int]] = None,
-    failed_tasks_details: Optional[List[FailedTaskDetail]] = None,
-    context: Optional[Dict[str, Any]] = None,
-) -> RunStateResponse:
+@dataclass
+class RunStateInput:
+    """Agrupa los campos necesarios para construir un RunStateResponse."""
+
+    run_id: str
+    job_id: str
+    execution_mode: ExecutionMode
+    status: RunStatus
+    total_tasks: int
+    succeeded: int
+    failed: int
+    created_at: datetime
+    started_at: Optional[datetime] = None
+    scraping_completed_at: Optional[datetime] = None
+    compacted_at: Optional[datetime] = None
+    deadline_at: Optional[datetime] = None
+    raw_bucket: Optional[str] = None
+    raw_prefix: Optional[str] = None
+    target_bucket: Optional[str] = None
+    compacted_prefix: Optional[str] = None
+    parquet_files: List[str] = field(default_factory=list)
+    total_rows_compacted: int = 0
+    error_summary: Dict[str, int] = field(default_factory=dict)
+    failed_tasks_details: List[FailedTaskDetail] = field(default_factory=list)
+    context: Dict[str, Any] = field(default_factory=dict)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    """Asegura que el datetime tenga zona horaria UTC."""
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _compute_duration_seconds(
+    start: Optional[datetime],
+    end: Optional[datetime],
+) -> Optional[float]:
+    """Calcula la duración en segundos entre dos marcas temporales si ambas existen."""
+    if start is None or end is None:
+        return None
+    delta = (_ensure_utc(end) - _ensure_utc(start)).total_seconds()
+    return round(max(delta, 0.0), 3)
+
+
+def build_run_state_from_fields(data: RunStateInput) -> RunStateResponse:
     """Construye un RunStateResponse completo calculando ratios y duraciones."""
     now = datetime.now(timezone.utc)
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=timezone.utc)
+    created_at = _ensure_utc(data.created_at)
 
-    done = min(succeeded + failed, total_tasks) if total_tasks > 0 else (succeeded + failed)
-    pending = max(total_tasks - (succeeded + failed), 0)
-    completion_rate = round(done / total_tasks, 4) if total_tasks > 0 else 1.0
-    success_rate = round(min(succeeded, total_tasks) / total_tasks, 4) if total_tasks > 0 else 1.0
+    total = data.total_tasks
+    done = min(data.succeeded + data.failed, total) if total > 0 else (data.succeeded + data.failed)
+    pending = max(total - (data.succeeded + data.failed), 0)
+    completion_rate = round(done / total, 4) if total > 0 else 1.0
+    success_rate = round(min(data.succeeded, total) / total, 4) if total > 0 else 1.0
 
-    end_ref = compacted_at or scraping_completed_at or (now if not status.is_terminal else now)
-    if end_ref.tzinfo is None:
-        end_ref = end_ref.replace(tzinfo=timezone.utc)
-    elapsed_seconds = round(max((end_ref - created_at).total_seconds(), 0.0), 3)
-
-    scraping_duration: Optional[float] = None
-    if scraping_completed_at is not None:
-        s_ref = started_at or created_at
-        if s_ref.tzinfo is None:
-            s_ref = s_ref.replace(tzinfo=timezone.utc)
-        sc = (
-            scraping_completed_at
-            if scraping_completed_at.tzinfo is not None
-            else scraping_completed_at.replace(tzinfo=timezone.utc)
-        )
-        scraping_duration = round(max((sc - s_ref).total_seconds(), 0.0), 3)
-
-    compaction_duration: Optional[float] = None
-    if compacted_at is not None and scraping_completed_at is not None:
-        c_end = (
-            compacted_at
-            if compacted_at.tzinfo is not None
-            else compacted_at.replace(tzinfo=timezone.utc)
-        )
-        sc = (
-            scraping_completed_at
-            if scraping_completed_at.tzinfo is not None
-            else scraping_completed_at.replace(tzinfo=timezone.utc)
-        )
-        compaction_duration = round(max((c_end - sc).total_seconds(), 0.0), 3)
+    end_ref = data.compacted_at or data.scraping_completed_at or now
+    elapsed_seconds = _compute_duration_seconds(created_at, end_ref)
+    scraping_duration = _compute_duration_seconds(
+        data.started_at or created_at,
+        data.scraping_completed_at,
+    )
+    compaction_duration = _compute_duration_seconds(
+        data.scraping_completed_at,
+        data.compacted_at,
+    )
 
     return RunStateResponse(
-        run_id=run_id,
-        job_id=job_id,
-        execution_mode=execution_mode,
-        status=status,
-        is_terminal=status.is_terminal,
+        run_id=data.run_id,
+        job_id=data.job_id,
+        execution_mode=data.execution_mode,
+        status=data.status,
+        is_terminal=data.status.is_terminal,
         progress=RunProgress(
-            total_tasks=total_tasks,
-            succeeded=succeeded,
-            failed=failed,
+            total_tasks=total,
+            succeeded=data.succeeded,
+            failed=data.failed,
             pending=pending,
             completion_rate=completion_rate,
             success_rate=success_rate,
         ),
         timing=RunTiming(
             created_at=created_at,
-            started_at=started_at,
-            scraping_completed_at=scraping_completed_at,
-            compacted_at=compacted_at,
-            deadline_at=deadline_at,
+            started_at=data.started_at,
+            scraping_completed_at=data.scraping_completed_at,
+            compacted_at=data.compacted_at,
+            deadline_at=data.deadline_at,
             elapsed_seconds=elapsed_seconds,
             scraping_duration_seconds=scraping_duration,
             compaction_duration_seconds=compaction_duration,
         ),
         storage=RunStorageInfo(
-            raw_bucket=raw_bucket,
-            raw_prefix=raw_prefix,
-            target_bucket=target_bucket,
-            compacted_prefix=compacted_prefix,
-            parquet_files=parquet_files or [],
-            total_rows_compacted=total_rows_compacted,
+            raw_bucket=data.raw_bucket,
+            raw_prefix=data.raw_prefix,
+            target_bucket=data.target_bucket,
+            compacted_prefix=data.compacted_prefix,
+            parquet_files=data.parquet_files,
+            total_rows_compacted=data.total_rows_compacted,
         ),
         errors=RunErrorsInfo(
-            by_category=error_summary or {},
-            failed_tasks=failed_tasks_details or [],
+            by_category=data.error_summary,
+            failed_tasks=data.failed_tasks_details,
         ),
-        context=context or {},
+        context=data.context,
     )
 
 
@@ -230,27 +231,29 @@ class PostgresRunRepository(RunRepositoryInterface):
                 continue
 
         return build_run_state_from_fields(
-            run_id=row["run_id"],
-            job_id=row["job_id"],
-            execution_mode=ExecutionMode(row["execution_mode"]),
-            status=RunStatus(row["status"]),
-            total_tasks=int(row["total_tasks"]),
-            succeeded=int(row["succeeded_tasks"]),
-            failed=int(row["failed_tasks"]),
-            created_at=row["created_at"],
-            started_at=row["started_at"],
-            scraping_completed_at=row["scraping_completed_at"],
-            compacted_at=row["compacted_at"],
-            deadline_at=row["deadline_at"],
-            raw_bucket=row["raw_bucket"],
-            raw_prefix=row["raw_prefix"],
-            target_bucket=row["target_bucket"],
-            compacted_prefix=row["compacted_prefix"],
-            parquet_files=list(_parse_json_field(row["parquet_files"], [])),
-            total_rows_compacted=int(row["total_rows_compacted"] or 0),
-            error_summary=dict(_parse_json_field(row["error_summary"], {})),
-            failed_tasks_details=failed_details,
-            context=dict(_parse_json_field(row["context"], {})),
+            RunStateInput(
+                run_id=row["run_id"],
+                job_id=row["job_id"],
+                execution_mode=ExecutionMode(row["execution_mode"]),
+                status=RunStatus(row["status"]),
+                total_tasks=int(row["total_tasks"]),
+                succeeded=int(row["succeeded_tasks"]),
+                failed=int(row["failed_tasks"]),
+                created_at=row["created_at"],
+                started_at=row["started_at"],
+                scraping_completed_at=row["scraping_completed_at"],
+                compacted_at=row["compacted_at"],
+                deadline_at=row["deadline_at"],
+                raw_bucket=row["raw_bucket"],
+                raw_prefix=row["raw_prefix"],
+                target_bucket=row["target_bucket"],
+                compacted_prefix=row["compacted_prefix"],
+                parquet_files=list(_parse_json_field(row["parquet_files"], [])),
+                total_rows_compacted=int(row["total_rows_compacted"] or 0),
+                error_summary=dict(_parse_json_field(row["error_summary"], {})),
+                failed_tasks_details=failed_details,
+                context=dict(_parse_json_field(row["context"], {})),
+            )
         )
 
     async def ensure_schema(self) -> None:

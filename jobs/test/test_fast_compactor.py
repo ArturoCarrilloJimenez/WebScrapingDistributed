@@ -9,6 +9,8 @@ import pytest
 from compact_s3 import (
     _finalize_fast_run_state,
     _get_client,
+    _parse_cli_args,
+    _process_fast_daemon_item,
     compact_single_run,
     get_list_of_batches,
 )
@@ -193,3 +195,76 @@ async def test_finalize_fast_run_state_sets_ready_and_partial_ready():
     )
     assert st_partial == RunStatus.PARTIAL_READY
     assert fake_redis.store["run:run-2:state"]["status"] == "PARTIAL_READY"
+
+
+class _AsyncCtxMock:
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def __aenter__(self):
+        return self._conn
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_finalize_fast_run_state_updates_postgres_and_handles_failed(s3_mock):
+    """Cubre actualización en PostgreSQL, estado FAILED y flujo de _process_fast_daemon_item."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    fake_redis = _MiniRedis()
+    fake_redis.store["run:run-pg:state"] = {
+        "succeeded": "5",
+        "failed": "1",
+        "started_at": "2026-12-09T09:00:00+00:00",
+        "scraping_completed_at": "2026-12-09T09:00:30+00:00",
+    }
+    fake_redis.store["run:run-pg:error_counts"] = {"TIMEOUT": "1"}
+    fake_redis.store["run:run-pg:failed_tasks"] = ['{"task_id":"t-9","category":"TIMEOUT"}']
+
+    conn = MagicMock()
+    conn.execute = AsyncMock()
+    pg_pool = MagicMock()
+    pg_pool.acquire = MagicMock(return_value=_AsyncCtxMock(conn))
+
+    st_fail = await _finalize_fast_run_state(
+        run_id="run-pg",
+        job_id="bancos-noticias",
+        partial=False,
+        parquet_files=[],
+        total_rows=0,
+        redis_client=fake_redis,
+        pg_pool=pg_pool,
+        failed_error="S3 boom",
+    )
+    assert st_fail == RunStatus.FAILED
+    conn.execute.assert_awaited_once()
+
+    # _process_fast_daemon_item con run vacío en S3 -> READY con 0 filas
+    settings.fast_compactor_partial_flush_grace_seconds = 0.0
+    async with _get_client() as client:
+        await _process_fast_daemon_item(
+            client,
+            client,
+            fake_redis,
+            pg_pool,
+            json.dumps({"run_id": "run-empty", "job_id": "bancos-noticias", "partial": True}),
+        )
+    assert fake_redis.store["run:run-empty:state"]["status"] == "PARTIAL_READY"
+
+
+def test_parse_cli_args_modes(monkeypatch):
+    """Valida los modos CLI --fast-daemon y --job-id/--run-id/--force."""
+    monkeypatch.setattr("sys.argv", ["compact_s3.py", "--fast-daemon"])
+    args_daemon = _parse_cli_args()
+    assert args_daemon.fast_daemon is True
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["compact_s3.py", "--job-id", "bancos-noticias", "--run-id", "run-1", "--force"],
+    )
+    args_single = _parse_cli_args()
+    assert args_single.job_id == "bancos-noticias"
+    assert args_single.run_id == "run-1"
+    assert args_single.force is True

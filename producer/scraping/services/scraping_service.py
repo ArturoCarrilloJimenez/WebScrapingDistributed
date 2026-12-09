@@ -106,6 +106,27 @@ class ScrapingOrchestrator:
 
 
 
+    async def _enqueue_task_chunks(
+        self,
+        queue: asyncio.Queue,
+        tasks: List[TaskModel],
+        request: BulkTaskRequest,
+        task_type: str,
+        *,
+        run_id: Optional[str] = None,
+        deadline_at: Optional[datetime] = None,
+    ) -> None:
+        """Divide una lista homogénea de tareas en lotes de 10 y los coloca en la cola interna."""
+        for i in range(0, len(tasks), 10):
+            chunk = tasks[i : i + 10]
+            batch_id = str(uuid4())
+            mapped_tasks = [
+                self._map_to_task(batch_id, task, request, run_id=run_id, deadline_at=deadline_at)
+                for task in chunk
+            ]
+            await queue.put((mapped_tasks, task_type))
+            log.info(f"Mapeamos el lote {task_type} con id {batch_id}")
+
     async def _process_in_parallel(
         self,
         tasks: List[TaskModel],
@@ -125,35 +146,21 @@ class ScrapingOrchestrator:
 
         queue = asyncio.Queue(maxsize=100)
 
-        # Mapea las tareas
         async def mapper():
-            static_chunks = [static_tasks[i : i + 10] for i in range(0, len(static_tasks), 10)]
-            for chunk in static_chunks:
-                batch_id = str(uuid4())
-                mapped_tasks = [
-                    self._map_to_task(batch_id, task, request, run_id=run_id, deadline_at=deadline_at)
-                    for task in chunk
-                ]
-                await queue.put((mapped_tasks, "static"))
-                log.info(f"Mapeamos el lote estático con id {batch_id}")
-
-            dynamic_chunks = [dynamic_tasks[i : i + 10] for i in range(0, len(dynamic_tasks), 10)]
-            for chunk in dynamic_chunks:
-                batch_id = str(uuid4())
-                mapped_tasks = [
-                    self._map_to_task(batch_id, task, request, run_id=run_id, deadline_at=deadline_at)
-                    for task in chunk
-                ]
-                await queue.put((mapped_tasks, "dynamic"))
-                log.info(f"Mapeamos el lote dinámico con id {batch_id}")
-
+            await self._enqueue_task_chunks(
+                queue, static_tasks, request, "static", run_id=run_id, deadline_at=deadline_at
+            )
+            await self._enqueue_task_chunks(
+                queue, dynamic_tasks, request, "dynamic", run_id=run_id, deadline_at=deadline_at
+            )
             await queue.put(None)  # Señal de fin
 
-        # Envia las tareas
         async def sender():
             results = []
-            target_static = self.adapter_static_fast if is_fast else self.adapter_static
-            target_dynamic = self.adapter_dynamic_fast if is_fast else self.adapter_dynamic
+            adapters = {
+                "dynamic": self.adapter_dynamic_fast if is_fast else self.adapter_dynamic,
+                "static": self.adapter_static_fast if is_fast else self.adapter_static,
+            }
 
             while True:
                 item = await queue.get()
@@ -161,13 +168,8 @@ class ScrapingOrchestrator:
                     break
 
                 batch, task_type = item
-
-                # Aquí usamos el semáforo para controlar la concurrencia de RED
                 async with self._semaphore:
-                    if task_type == "dynamic":
-                        res = await target_dynamic.send_batch(batch)
-                    else:
-                        res = await target_static.send_batch(batch)
+                    res = await adapters[task_type].send_batch(batch)
                     results.append(res)
                     log.info(f"Enviamos el lote {task_type} ({request.execution_mode.value}) {batch[0].batch_id}")
                 queue.task_done()

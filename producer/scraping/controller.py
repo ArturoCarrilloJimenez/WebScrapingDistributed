@@ -72,7 +72,6 @@ async def create_scraping_job(
 
 @routesScrapingTasks.get(
     "/runs/{run_id}",
-    response_model=RunStateResponse,
     status_code=status.HTTP_200_OK,
 )
 async def get_run_status(
@@ -91,13 +90,12 @@ async def get_run_status(
 
 @routesScrapingTasks.get(
     "/jobs/{job_id}/runs",
-    response_model=JobRunsListResponse,
     status_code=status.HTTP_200_OK,
 )
 async def list_job_runs(
     job_id: str,
     run_tracker: Annotated[RunTrackingService, Depends(get_run_tracking_service)],
-    limit: int = Query(default=20, ge=1, le=200),
+    limit: Annotated[int, Query(ge=1, le=200)] = 20,
 ) -> JobRunsListResponse:
     """Lista las ejecuciones históricas y activas asociadas a un job_id reutilizable."""
     return await run_tracker.list_job_runs(job_id=job_id, limit=limit)

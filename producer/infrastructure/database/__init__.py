@@ -6,6 +6,7 @@ from .domain_repository import (
 from .run_repository import (
     RunRepositoryInterface,
     PostgresRunRepository,
+    RunStateInput,
     build_run_state_from_fields,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "PostgresDomainPolicyRepository",
     "RunRepositoryInterface",
     "PostgresRunRepository",
+    "RunStateInput",
     "build_run_state_from_fields",
 ]

@@ -210,3 +210,66 @@ async def test_controller_discards_expired_fast_task_and_uses_fast_retry_backoff
     )
     assert controller.ack_queue.qsize() == 2
     assert reporter.report_failed_task.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_priority_consumer_anti_starvation_yields_to_batch():
+    """Cuando max_consecutive_priority_polls > 0, cede turno a batch tras N ciclos seguidos."""
+    priority_adapter = MagicMock()
+    priority_adapter.queue_url = "https://sqs/fast"
+    batch_adapter = MagicMock()
+    batch_adapter.queue_url = "https://sqs/batch"
+
+    fast_task = _make_task("f1", queue_url=priority_adapter.queue_url)
+    batch_task = _make_task("b1", mode=ExecutionMode.BATCH, queue_url=batch_adapter.queue_url)
+
+    priority_adapter.fetch = AsyncMock(return_value=[fast_task])
+    batch_adapter.fetch = AsyncMock(return_value=[batch_task])
+
+    consumer = PrioritySQSConsumer(
+        priority_consumer=priority_adapter,
+        batch_consumer=batch_adapter,
+        max_consecutive_priority_polls=2,
+    )
+
+    assert await consumer.fetch(5) == [fast_task]
+    assert await consumer.fetch(5) == [fast_task]
+    # Al 3er ciclo debe ceder el turno a batch
+    assert await consumer.fetch(5) == [batch_task]
+
+
+@pytest.mark.asyncio
+async def test_worker_run_reporter_records_success_and_failure_via_lua():
+    """Valida WorkerRunReporter: ejecución de Lua para éxitos/fallos y manejo de errores."""
+    from scraping.services.run_reporter import WorkerRunReporter
+
+    pipe = MagicMock()
+    pipe.hincrby = MagicMock(return_value=pipe)
+    pipe.expire = MagicMock(return_value=pipe)
+    pipe.lpush = MagicMock(return_value=pipe)
+    pipe.ltrim = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[1, True, 1, True, True])
+
+    lua_callable = AsyncMock(return_value=[1, "COMPACTING", 2, 0, 2, 1])
+    fake_redis = MagicMock()
+    fake_redis.register_script = MagicMock(return_value=lua_callable)
+    fake_redis.pipeline = MagicMock(return_value=pipe)
+    fake_redis.aclose = AsyncMock()
+
+    reporter = WorkerRunReporter(redis_client=fake_redis)
+    t1 = _make_task("t-ok-1", run_id="run-rep-1")
+    t2 = _make_task("t-fail-1", run_id="run-rep-1")
+
+    await reporter.report_succeeded_batch([t1])
+    lua_callable.assert_awaited_once()
+
+    await reporter.report_failed_task(t2, category="TIMEOUT", message="timed out")
+    pipe.execute.assert_awaited_once()
+    assert lua_callable.await_count == 2
+
+    # Tarea sin run_id se ignora sin tocar Redis
+    t_no_run = _make_task("t-legacy", run_id=None)
+    await reporter.report_failed_task(t_no_run, category="NOT_FOUND", message="404")
+    assert lua_callable.await_count == 2
+
+    await reporter.close()
