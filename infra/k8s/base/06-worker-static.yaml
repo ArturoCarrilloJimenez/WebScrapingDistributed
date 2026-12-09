@@ -49,6 +49,12 @@ spec:
                 secretKeyRef:
                   name: scraping-secrets
                   key: SQS_QUEUE_URL_STATIC
+            - name: SQS_PRIORITY_QUEUE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: scraping-secrets
+                  key: SQS_QUEUE_URL_STATIC_FAST
+                  optional: true
             - name: SQS_REGION
               valueFrom:
                 secretKeyRef:

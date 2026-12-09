@@ -14,10 +14,17 @@ log = Logger("SQS Adapter")
 
 
 class SQSAioBotoAdapter(BaseConsumer):
-    def __init__(self, endpoint_url: str, queue_url: str, region: str = "us-east-1"):
+    def __init__(
+        self,
+        endpoint_url: str,
+        queue_url: str,
+        region: str = "us-east-1",
+        wait_time_seconds: int = 20,
+    ):
         self.endpoint_url = endpoint_url
         self.queue_url = queue_url
         self.region = region
+        self.wait_time_seconds = wait_time_seconds
         self.session = aioboto3.Session()
         self._client = None
         self.NUM_MAX_TASKS = min(settings.num_max_tasks, 10)
@@ -93,16 +100,17 @@ class SQSAioBotoAdapter(BaseConsumer):
         response = await client.receive_message(
             QueueUrl=self.queue_url,
             MaxNumberOfMessages=batch_size,
-            WaitTimeSeconds=20,  # Long Polling activo para reducir costes y llamadas vacías
+            WaitTimeSeconds=self.wait_time_seconds,
             AttributeNames=["All"]
         )
 
         tasks = []
         for msg in response.get("Messages", []):
             try:
-                # Inyectamos el ReceiptHandle en la metadata para poder hacer Ack luego
+                # Inyectamos el ReceiptHandle y la cola de origen en metadata para ACK/heartbeat
                 task = ScrapingTask.model_validate_json(msg["Body"])
                 task.context["_sqs_handle"] = msg["ReceiptHandle"]
+                task.context["_sqs_queue_url"] = self.queue_url
 
                 # Obtenemos el número de intentos desde los atributos del mensaje para gestionar reintentos
                 # Debemos de hacerlo de esta forma porque SQS no reenvía el mismo mensaje con un contador de reintentos actualizado, sino que es el consumidor quien debe inferirlo a partir de los atributos del mensaje.

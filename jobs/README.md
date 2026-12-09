@@ -100,16 +100,19 @@ El módulo comparte un objeto centralizado de configuración mediante `jobs/conf
 | `S3_PREFIX_COMPACTED_DATA` | String | `compacted-data` | Prefijo virtual de destino para datasets Parquet ZSTD. |
 | `DELETE_RAW_AFTER_COMPACTION` | Boolean | `True` | Si es `True`, purga de MinIO los fragmentos JSONL tras subida exitosa del Parquet. |
 | `RAW_DATA_RETENTION_DAYS` | Integer | `7` | Días de retención TTL de contingencia para datos crudos. |
+| `REDIS_HOST` / `REDIS_PORT` | String / Int | `localhost` / `6379` | Redis para escuchar `compaction:fast:queue` en `--fast-daemon` y actualizar estado. |
+| `POSTGRES_HOST` / `POSTGRES_DB` | String | `localhost` / `webscraping_db` | PostgreSQL para actualizar `scraping_runs` a `READY` / `PARTIAL_READY`. |
 
 ---
 
 ## 🛠️ Ejecución y Suite de Pruebas
 
-### 1. Ejecución Automática en Kubernetes (CronJob)
-El compactador está desplegado como un `CronJob` de Kubernetes (`infra/k8s/09-cronjob-compactor.yaml`) que se dispara automáticamente cada 4 horas (`0 */4 * * *`):
+### 1. Ejecución Automática en Kubernetes (`CronJob` + `Fast Compactor KEDA`)
+* **Batch (`infra/k8s/base/09-cronjob-compactor.yaml`)**: `CronJob` cada 15 minutos (`*/15 * * * *`) para lotes masivos y purga TTL. Ignora archivos recientes (`/run_id=`) de `fast_batch` durante 1 hora.
+* **Fast-Batch (`infra/k8s/base/10-fast-compactor.yaml`)**: `Deployment` escalado por KEDA (`0` réplicas en reposo) ejecutando `compact_s3.py --fast-daemon` sobre la lista Redis `compaction:fast:queue`.
 ```bash
-# Comprobar el estado del CronJob
-kubectl get cronjob -n web-scraping-distributed
+# Comprobar el estado del CronJob y del Fast Compactor
+kubectl get cronjob,deployment -n web-scraping-distributed
 
 # Lanzar una ejecución manual puntual en el clúster
 kubectl create job --from=cronjob/data-lake-compactor manual-compaction-test -n web-scraping-distributed
@@ -118,14 +121,20 @@ kubectl create job --from=cronjob/data-lake-compactor manual-compaction-test -n 
 ### 2. Lanzamiento Local Manual
 Los jobs se invocan de forma independiente desde su raíz usando el gestor de dependencias `uv`:
 ```bash
-# Lanzar el compactador de S3 localmente
+# Modo batch estándar
 uv run compact_s3.py
+
+# Compactar un job o run concreto saltándose umbrales batch
+uv run compact_s3.py --job-id bancos-noticias --run-id run-0900 --force
+
+# Modo demonio reactivo para fast_batch
+uv run compact_s3.py --fast-daemon
 ```
 
 ### 3. Batería de Pruebas Integradas
 Las pruebas se localizan en `jobs/test/` y simulan la infraestructura AWS usando `ThreadedMotoServer` en memoria para persistencia de sockets y aislamiento absoluto:
 ```bash
-# Ejecutar los 10 tests del módulo
+# Ejecutar los 15 tests del módulo
 uv run pytest
 
 # Inspeccionar reporte de cobertura de código

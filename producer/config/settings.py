@@ -1,3 +1,4 @@
+from typing import Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,15 +12,33 @@ class Settings(BaseSettings):
     sqs_endpoint_url: str = "http://localhost:9324"  # URL del endpoint de SQS local
     sqs_queue_url: str = "http://localhost:9324/000000000000/my-queue"  # URL de la cola SQS local
     sqs_queue_url_dynamic: str = "http://localhost:9324/000000000000/my-queue-dynamic"  # URL de la cola SQS local
+    sqs_queue_url_static_fast: Optional[str] = None  # Cola prioritaria para fast_batch estatico
+    sqs_queue_url_dynamic_fast: Optional[str] = None  # Cola prioritaria para fast_batch dinamico
     aws_access_key_id: str = "test"  # Clave de acceso de AWS (puede ser cualquier valor para pruebas locales)
     aws_secret_access_key: str = "test"  # Clave secreta de acceso de AWS (puede ser cualquier valor para pruebas locales)
 
-    # Base de Datos PostgreSQL (Gobernanza de Dominios)
+    # Base de Datos PostgreSQL (Gobernanza de Dominios y Registro de Ejecuciones)
     postgres_host: str = "localhost"
     postgres_port: int = 5432
     postgres_user: str = "postgres"
     postgres_password: str = "postgres"
     postgres_db: str = "webscraping_db"
+
+    # Redis (Contadores atomicos en caliente y cola de disparo de compactacion rapida)
+    redis_host: str = "localhost"
+    redis_port: int = 6379
+    redis_password: Optional[str] = None
+    redis_db: int = 0
+
+    # Metadatos de Data Lake S3/MinIO para trazabilidad en GET /runs/{run_id}
+    raw_s3_bucket_name: str = "scraping-data-lake"
+    s3_prefix_raw_data: str = "raw-data"
+    target_s3_bucket_name: str = "scraping-data-lake"
+    s3_prefix_compacted_data: str = "compacted-data"
+
+    # Configuracion Fast-Batch (SLA y Watchdog)
+    fast_batch_default_deadline_seconds: int = 300
+    fast_batch_watchdog_interval_seconds: float = 10.0
 
 
     # Se usa model_config con SettingsConfigDict

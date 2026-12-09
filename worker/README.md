@@ -10,7 +10,7 @@ El Worker está diseñado bajo un enfoque **no bloqueante y concurrente** utiliz
 
 ```mermaid
 graph TD
-    SQS[(SQS: static o dynamic)] -->|1. Fetch Batch min slots| Engine[Worker Engine / Controller]
+    SQS[(SQS: batch + -fast)] -->|1. PrioritySQSConsumer: fast primero| Engine[Worker Engine / Controller]
     Engine -->|2. Control de Concurrencia - Semáforo| Semaphore{Slots disponibles}
     
     subgraph Procesamiento Concurrente de Tareas
@@ -130,7 +130,12 @@ El comportamiento del Worker se controla mediante `config/settings.py` alimentad
 | `WORKER_NUM_MAX_CONCURRENT_TASKS` | `int` | `10` | Concurrencia máxima (Semáforo) por réplica de Worker |
 | `NUM_MAX_TASKS` | `int` | `10` | Lote máximo de lectura y borrado en SQS (máx 10) |
 | `SQS_ENDPOINT_URL` | `str` | `http://localhost:4566` | Endpoint del broker SQS (LocalStack / Floci / AWS) |
-| `SQS_QUEUE_URL` | `str` | `...` | URL física de la cola SQS consumida (estática o dinámica) |
+| `SQS_QUEUE_URL` | `str` | `...` | URL física de la cola SQS estándar consumida (estática o dinámica) |
+| `SQS_PRIORITY_QUEUE_URL` | `str` | `None` | URL opcional de la cola prioritaria `-fast` (activa `PrioritySQSConsumer`) |
+| `SQS_BATCH_WAIT_TIME_SECONDS` | `int` | `5` | Long polling en cola `batch` cuando coexiste con cola prioritaria |
+| `SQS_MAX_CONSECUTIVE_PRIORITY_POLLS` | `int` | `0` | `0` = prioridad estricta; `>0` = anti-starvation opcional |
+| `FAST_BATCH_BUFFER_MAX_SECONDS` | `float` | `2.0` | Ventana máxima de buffer en RAM para `fast_batch` |
+| `FAST_BATCH_BUFFER_MAX_RECORDS` | `int` | `10` | Límite de registros antes de flush inmediato en `fast_batch` |
 | `DEFAULT_REGION_AWS` | `str` | `us-east-1` | Región AWS por defecto del sistema |
 | **Landing Zone de Almacenamiento (MinIO / S3)** | | | |
 | `S3_ENDPOINT_URL` | `str` | `http://localhost:9000` | Endpoint de la Landing Zone de almacenamiento |
@@ -172,7 +177,7 @@ SQS_QUEUE_URL=http://localhost:4566/000000000000/scraping-tasks-dynamic uv run p
 ```
 
 ### 3. Ejecutar la Suite de Pruebas
-El Worker incluye **84 pruebas unitarias e integradas asíncronas** con simulación completa de SQS, S3 (Moto), Redis, robots.txt y motores de parseo:
+El Worker incluye **99 pruebas unitarias e integradas asíncronas** con simulación completa de SQS, `PrioritySQSConsumer`, S3 (Moto), Redis, robots.txt y motores de parseo:
 ```bash
 uv run pytest
 ```

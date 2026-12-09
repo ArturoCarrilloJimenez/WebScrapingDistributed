@@ -1,6 +1,7 @@
-from typing import Any, List
+from typing import Any, List, Optional
 
 from pydantic import BaseModel
+from shared.models.run_state import ExecutionMode
 from shared.models.scraping_task import ScrapingTask
 
 
@@ -14,3 +15,6 @@ class Buffer(BaseModel):
     current_bytes_size: int
     records: List[str]
     tasks: List[ScrapingTask]
+    job_id: str = ""
+    run_id: Optional[str] = None
+    execution_mode: ExecutionMode = ExecutionMode.BATCH

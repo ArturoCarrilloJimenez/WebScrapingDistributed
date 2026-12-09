@@ -48,6 +48,42 @@ spec:
                 secretKeyRef:
                   name: scraping-secrets
                   key: SQS_QUEUE_URL_DYNAMIC
+            - name: SQS_QUEUE_URL_STATIC_FAST
+              valueFrom:
+                secretKeyRef:
+                  name: scraping-secrets
+                  key: SQS_QUEUE_URL_STATIC_FAST
+                  optional: true
+            - name: SQS_QUEUE_URL_DYNAMIC_FAST
+              valueFrom:
+                secretKeyRef:
+                  name: scraping-secrets
+                  key: SQS_QUEUE_URL_DYNAMIC_FAST
+                  optional: true
+            - name: RAW_S3_BUCKET_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: scraping-secrets
+                  key: RAW_S3_BUCKET_NAME
+                  optional: true
+            - name: TARGET_S3_BUCKET_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: scraping-secrets
+                  key: TARGET_S3_BUCKET_NAME
+                  optional: true
+            - name: S3_PREFIX_RAW_DATA
+              valueFrom:
+                secretKeyRef:
+                  name: scraping-secrets
+                  key: S3_PREFIX_RAW_DATA
+                  optional: true
+            - name: S3_PREFIX_COMPACTED_DATA
+              valueFrom:
+                secretKeyRef:
+                  name: scraping-secrets
+                  key: S3_PREFIX_COMPACTED_DATA
+                  optional: true
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:

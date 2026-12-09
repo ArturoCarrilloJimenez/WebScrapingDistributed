@@ -8,6 +8,7 @@ for type in static dynamic; do
 
     # Delete existing queues to avoid attribute conflicts if database is persistent
     awslocal sqs delete-queue --queue-url "http://localhost:4566/000000000000/scraping-tasks-${type}" 2>/dev/null || true
+    awslocal sqs delete-queue --queue-url "http://localhost:4566/000000000000/scraping-tasks-${type}-fast" 2>/dev/null || true
     awslocal sqs delete-queue --queue-url "http://localhost:4566/000000000000/scraping-tasks-dlq-${type}" 2>/dev/null || true
 
     # 1. Crear la DLQ y CAPTURAR su URL inmediatamente
@@ -51,6 +52,20 @@ for type in static dynamic; do
         }'
 
     echo "Main queue 'scraping-tasks-${type}' created and linked to DLQ successfully."
+
+    # 3b. Crear la Cola Prioritaria (fast_batch) vinculada a la misma DLQ
+    FAST_VISIBILITY_TIMEOUT=120
+    if [ "$type" = "dynamic" ]; then
+        FAST_VISIBILITY_TIMEOUT=300
+    fi
+    awslocal sqs create-queue \
+        --queue-name scraping-tasks-${type}-fast \
+        --attributes '{
+            "VisibilityTimeout": "'$FAST_VISIBILITY_TIMEOUT'",
+            "RedrivePolicy": "{\"deadLetterTargetArn\":\"'"$DLQ_ARN"'\",\"maxReceiveCount\":\"6\"}"
+        }'
+
+    echo "Priority queue 'scraping-tasks-${type}-fast' created and linked to DLQ successfully."
 done
 
 

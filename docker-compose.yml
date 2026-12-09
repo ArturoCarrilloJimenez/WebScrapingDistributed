@@ -12,6 +12,8 @@ services:
       - SQS_ENDPOINT_URL=http://emulator-aws:4566
       - SQS_QUEUE_URL=http://emulator-aws:4566/000000000000/scraping-tasks-static
       - SQS_QUEUE_URL_DYNAMIC=http://emulator-aws:4566/000000000000/scraping-tasks-dynamic
+      - SQS_QUEUE_URL_STATIC_FAST=http://emulator-aws:4566/000000000000/scraping-tasks-static-fast
+      - SQS_QUEUE_URL_DYNAMIC_FAST=http://emulator-aws:4566/000000000000/scraping-tasks-dynamic-fast
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
       - POSTGRES_HOST=postgres
@@ -19,9 +21,16 @@ services:
       - POSTGRES_USER=${POSTGRES_USER:-postgres}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
       - POSTGRES_DB=${POSTGRES_DB:-webscraping_db}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - RAW_S3_BUCKET_NAME=${RAW_S3_BUCKET_NAME:-scraping-data-lake}
+      - TARGET_S3_BUCKET_NAME=${TARGET_S3_BUCKET_NAME:-scraping-data-lake}
+      - S3_PREFIX_RAW_DATA=${S3_PREFIX_RAW_DATA:-raw-data}
+      - S3_PREFIX_COMPACTED_DATA=${S3_PREFIX_COMPACTED_DATA:-compacted-data}
     depends_on:
       - emulator-aws
       - postgres
+      - redis
 
   worker-static:
     build:
@@ -32,6 +41,7 @@ services:
       - WORKER_NUM_MAX_CONCURRENT_TASKS=${WORKER_NUM_MAX_CONCURRENT_TASKS_STATIC}      
       - SQS_ENDPOINT_URL=http://emulator-aws:4566
       - SQS_QUEUE_URL=http://emulator-aws:4566/000000000000/scraping-tasks-static
+      - SQS_PRIORITY_QUEUE_URL=http://emulator-aws:4566/000000000000/scraping-tasks-static-fast
       - SQS_REGION=${SQS_REGION}
 
       # Almacenamiento Landing Zone: MinIO local (coste 0€, latencia < 2ms)
@@ -75,6 +85,7 @@ services:
       - WORKER_NUM_MAX_CONCURRENT_TASKS=${WORKER_NUM_MAX_CONCURRENT_TASKS_DYNAMIC}     
       - SQS_ENDPOINT_URL=http://emulator-aws:4566
       - SQS_QUEUE_URL=http://emulator-aws:4566/000000000000/scraping-tasks-dynamic
+      - SQS_PRIORITY_QUEUE_URL=http://emulator-aws:4566/000000000000/scraping-tasks-dynamic-fast
       - SQS_REGION=${SQS_REGION}
 
       # Almacenamiento Landing Zone: MinIO local (coste 0€, latencia < 2ms)
@@ -111,6 +122,36 @@ services:
       - emulator-aws
       - producer
       - redis
+
+  fast-compactor:
+    build:
+      context: .
+      dockerfile: jobs/Dockerfile
+    command: ["/app/.venv/bin/python", "compact_s3.py", "--fast-daemon"]
+    environment:
+      - RAW_S3_ENDPOINT_URL=http://minio:9000
+      - RAW_S3_BUCKET_NAME=${RAW_S3_BUCKET_NAME:-scraping-data-lake}
+      - RAW_S3_ACCESS_KEY_ID=${RAW_S3_ACCESS_KEY_ID:-minioadmin}
+      - RAW_S3_SECRET_ACCESS_KEY=${RAW_S3_SECRET_ACCESS_KEY:-minioadmin}
+      - TARGET_S3_ENDPOINT_URL=http://minio:9000
+      - TARGET_S3_BUCKET_NAME=${TARGET_S3_BUCKET_NAME:-scraping-data-lake}
+      - TARGET_S3_ACCESS_KEY_ID=${RAW_S3_ACCESS_KEY_ID:-minioadmin}
+      - TARGET_S3_SECRET_ACCESS_KEY=${RAW_S3_SECRET_ACCESS_KEY:-minioadmin}
+      - S3_PREFIX_RAW_DATA=${S3_PREFIX_RAW_DATA:-raw-data}
+      - S3_PREFIX_COMPACTED_DATA=${S3_PREFIX_COMPACTED_DATA:-compacted-data}
+      - DEFAULT_REGION_AWS=${DEFAULT_REGION_AWS:-us-east-1}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-webscraping_db}
+    depends_on:
+      - minio
+      - minio-init
+      - redis
+      - postgres
 
   minio:
     image: elestio/minio:latest

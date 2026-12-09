@@ -4,6 +4,7 @@ from typing import Optional, Dict, Any
 from uuid import uuid4
 
 from shared.models import ParserType, ParserValidatedMixin
+from shared.models.run_state import ExecutionMode
 
 
 class ScrapingTask(ParserValidatedMixin, BaseModel):
@@ -17,6 +18,18 @@ class ScrapingTask(ParserValidatedMixin, BaseModel):
     )
     job_id: str = Field(
         ..., description="ID del grupo de scraping (ej: amazon-beauty-2026)"
+    )
+    run_id: Optional[str] = Field(
+        default=None,
+        description="ID único de la ejecución (run) asociada a una llamada POST /scraping/tasks",
+    )
+    execution_mode: ExecutionMode = Field(
+        default=ExecutionMode.BATCH,
+        description="Modo de ejecución: 'batch' (alto volumen) o 'fast_batch' (baja latencia prioritaria)",
+    )
+    deadline_at: Optional[datetime] = Field(
+        default=None,
+        description="Fecha/hora UTC límite para descartar tareas vencidas en modo fast_batch",
     )
 
     # Objetivo
