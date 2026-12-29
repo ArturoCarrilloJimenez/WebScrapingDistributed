@@ -39,6 +39,17 @@ spec:
                   key: WORKER_NUM_MAX_CONCURRENT_TASKS_STATIC
             - name: PARSER_TYPE
               value: "static_css"
+            - name: PROXY_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: scraping-config
+                  key: PROXY_ENABLED_STATIC
+            - name: PROXY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: scraping-secrets
+                  key: PROXY_URL
+                  optional: true
             - name: SQS_ENDPOINT_URL
               valueFrom:
                 secretKeyRef:

@@ -148,3 +148,17 @@ async def test_client_cleanup_catches_close_exceptions():
     # Debe haber desalojado y vaciado la sesión a pesar de la excepción
     assert len(client._pool) == 0
     mock_bad_session.__aexit__.assert_called_once()
+
+
+async def test_mask_proxy_url():
+    """Valida que las credenciales embebidas en la URL del proxy se enmascaren antes de loguearse."""
+    assert SecureNetworkClient._mask_proxy_url(None) is None
+    assert SecureNetworkClient._mask_proxy_url("") is None
+    assert (
+        SecureNetworkClient._mask_proxy_url("http://user123:supersecret@gw.dataimpulse.com:823")
+        == "http://***:***@gw.dataimpulse.com:823"
+    )
+    assert (
+        SecureNetworkClient._mask_proxy_url("http://gw.dataimpulse.com:823")
+        == "http://gw.dataimpulse.com:823"
+    )
