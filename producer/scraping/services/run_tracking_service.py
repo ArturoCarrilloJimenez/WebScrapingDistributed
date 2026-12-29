@@ -341,6 +341,12 @@ class RunTrackingService:
 
         return transitioned
 
+    async def sync_run_with_redis(self, run: RunStateResponse) -> RunStateResponse:
+        """Sincroniza un run no terminal con los contadores vivos de Redis y persiste cambios en PostgreSQL."""
+        if run.is_terminal:
+            return run
+        return await self._merge_redis_state(run)
+
     async def get_run_state(self, run_id: str) -> Optional[RunStateResponse]:
         """Consulta el estado enriquecido en tiempo real de un run_id."""
         run = await self._repository.get_by_run_id(run_id)

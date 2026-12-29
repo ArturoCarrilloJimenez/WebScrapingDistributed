@@ -12,6 +12,8 @@ from infrastructure.database.run_repository import RunRepositoryInterface
 from infrastructure.k8s.monitor_client import K8sMonitorClient
 from infrastructure.task.sqs.adapter import SQSAioBotoAdapter
 from scraping.services.domain_policy_service import DomainPolicyService
+from scraping.services.run_tracking_service import RunTrackingService
+from shared import RunStateResponse
 from shared.logging import Logger
 
 logger = Logger("MonitorService")
@@ -48,6 +50,7 @@ class MonitorService:
         cache_ttl_seconds: float = settings.monitor_cache_ttl_seconds,
         proxy_budget_gb: float = settings.proxy_budget_gb,
         redis_client: Optional[aioredis.Redis] = None,
+        run_tracking_service: Optional[RunTrackingService] = None,
     ):
         self._run_repo = run_repository
         self._domain_service = domain_policy_service
@@ -62,6 +65,7 @@ class MonitorService:
         self._proxy_budget_gb = max(proxy_budget_gb, 0.01)
         self._redis_client = redis_client
         self._owns_redis = redis_client is None
+        self._run_tracking_service = run_tracking_service
         self._cache: Dict[str, tuple[float, Any]] = {}
 
     def _get_redis(self) -> aioredis.Redis:
@@ -278,6 +282,18 @@ class MonitorService:
             logger.debug(f"No se pudieron listar claves robots:* en Redis: {exc}")
         return domains
 
+    async def _sync_runs_with_redis(self, runs: List[RunStateResponse]) -> List[RunStateResponse]:
+        """Fusiona runs no terminales con sus contadores vivos en Redis."""
+        if self._run_tracking_service is None:
+            return runs
+        synced: List[RunStateResponse] = []
+        for run in runs:
+            if run.is_terminal:
+                synced.append(run)
+            else:
+                synced.append(await self._run_tracking_service.sync_run_with_redis(run))
+        return synced
+
     async def get_runs(
         self,
         *,
@@ -287,7 +303,7 @@ class MonitorService:
         job_id: Optional[str] = None,
         execution_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Lista runs paginados y filtrables desde PostgreSQL."""
+        """Lista runs paginados y filtrables desde PostgreSQL fusionados con Redis en vivo."""
         runs, total = await self._run_repo.list_recent_runs(
             limit=limit,
             offset=offset,
@@ -295,6 +311,7 @@ class MonitorService:
             job_id=job_id,
             execution_mode=execution_mode,
         )
+        runs = await self._sync_runs_with_redis(runs)
         return {
             "total": total,
             "limit": limit,
@@ -307,6 +324,10 @@ class MonitorService:
         cached = self._get_cached("summary", force_refresh)
         if cached is not None:
             return cached
+
+        if self._run_tracking_service is not None:
+            recent_runs, _ = await self._run_repo.list_recent_runs(limit=50, offset=0)
+            await self._sync_runs_with_redis(recent_runs)
 
         runs_stats = await self._run_repo.get_runs_summary_stats()
         cluster = await self.get_cluster(force_refresh=force_refresh)
