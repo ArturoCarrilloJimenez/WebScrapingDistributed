@@ -707,3 +707,70 @@ async def test_mount_dashboard_executes_page():
         assert fake_ui.page_fn is not None
         await fake_ui.page_fn()
         await fake_ui.timer_cb()
+
+
+@pytest.mark.asyncio
+async def test_monitor_service_merges_live_redis_state_for_non_terminal_runs():
+    run_repo = PostgresRunRepository(pool=None)
+    queued_run = build_run_state_from_fields(
+        RunStateInput(
+            run_id="run-live-1",
+            job_id="sec-8k",
+            execution_mode=ExecutionMode.BATCH,
+            status=RunStatus.QUEUED,
+            total_tasks=13,
+            succeeded=0,
+            failed=0,
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    await run_repo.create_run(queued_run)
+
+    completed_run = build_run_state_from_fields(
+        RunStateInput(
+            run_id="run-live-1",
+            job_id="sec-8k",
+            execution_mode=ExecutionMode.BATCH,
+            status=RunStatus.COMPLETED,
+            total_tasks=13,
+            succeeded=13,
+            failed=0,
+            created_at=queued_run.timing.created_at,
+        )
+    )
+
+    fake_tracker = MagicMock()
+
+    async def _fake_sync(run):
+        await run_repo.update_run_state(completed_run)
+        return completed_run
+
+    fake_tracker.sync_run_with_redis = AsyncMock(side_effect=_fake_sync)
+
+    k8s_client = MagicMock()
+    k8s_client.get_cluster_snapshot = AsyncMock(
+        return_value={"available": False, "deployments": [], "pods": [], "nodes": []}
+    )
+    redis_mock = MagicMock()
+    redis_mock.ping = AsyncMock(return_value=True)
+    redis_mock.pipeline.side_effect = ConnectionError("skip")
+
+    svc = MonitorService(
+        run_repository=run_repo,
+        domain_policy_service=DomainPolicyService(repository=None),
+        db_manager=MagicMock(pool=None),
+        k8s_client=k8s_client,
+        sqs_adapters={},
+        redis_client=redis_mock,
+        run_tracking_service=fake_tracker,
+    )
+
+    runs_resp = await svc.get_runs()
+    assert runs_resp["runs"][0]["status"] == "COMPLETED"
+    assert runs_resp["runs"][0]["progress"]["succeeded"] == 13
+    assert runs_resp["runs"][0]["progress"]["success_rate"] == 1.0
+
+    summary = await svc.get_summary(force_refresh=True)
+    assert summary["runs"]["active_runs"] == 0
+    assert summary["runs"]["succeeded_tasks_today"] == 13
+

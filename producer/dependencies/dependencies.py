@@ -78,6 +78,7 @@ _monitor_service_instance = MonitorService(
     redis_db=settings.redis_db,
     cache_ttl_seconds=settings.monitor_cache_ttl_seconds,
     proxy_budget_gb=settings.proxy_budget_gb,
+    run_tracking_service=_run_tracking_service_instance,
 )
 
 
