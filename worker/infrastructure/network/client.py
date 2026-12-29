@@ -41,6 +41,18 @@ class SecureNetworkClient:
         }
 
 
+    @staticmethod
+    def _mask_proxy_url(proxy_url: str | None) -> str | None:
+        """Enmascara las credenciales embebidas en la URL del proxy para evitar fugas en logs."""
+        if not proxy_url:
+            return None
+        parsed = urlparse(proxy_url)
+        if parsed.username or parsed.password:
+            host = parsed.hostname or ""
+            port = f":{parsed.port}" if parsed.port else ""
+            return f"{parsed.scheme}://***:***@{host}{port}"
+        return proxy_url
+
     async def _close_session_with_grace(self, session: AsyncSession, domain: str, delay: float = 15.0):
         """
         Cierra la sesión después de un período de gracia para permitir que las conexiones actuales terminen sin interrupciones abruptas.
@@ -69,6 +81,7 @@ class SecureNetworkClient:
         if use_proxy is not False and self.proxy_provider:
             proxy_string = self.proxy_provider.get_proxy_url(sticky_session_id)
 
+        masked_proxy = self._mask_proxy_url(proxy_string)
         headers_tuple = tuple(sorted(custom_headers.items())) if custom_headers else None
         key = (domain, proxy_string, sticky_session_id, headers_tuple)
 
@@ -94,7 +107,7 @@ class SecureNetworkClient:
                         f"Sesión para {domain} cerrada tras rotación."))
                 else:
                     log.info(
-                        f"Reutilizando sesión existente para dominio: {domain} | Proxy: {proxy_string} | Sticky ID: {sticky_session_id} | Request Count: {entry['request_count']}/{entry['limit']}")
+                        f"Reutilizando sesión existente para dominio: {domain} | Proxy: {masked_proxy} | Sticky ID: {sticky_session_id} | Request Count: {entry['request_count']}/{entry['limit']}")
                     return entry["session"]
 
             # 2. Desalojo si el pool está lleno (LRU básico)
@@ -128,7 +141,7 @@ class SecureNetworkClient:
             }
 
             log.info(
-                f"Sesión creada para dominio: {domain} | Proxy: {proxy_string} | Sticky ID: {sticky_session_id}")
+                f"Sesión creada para dominio: {domain} | Proxy: {masked_proxy} | Sticky ID: {sticky_session_id}")
 
             # Lanzar tarea de fondo para limpieza de sesiones inactivas
             if not self._cleanup_task or self._cleanup_task.done():

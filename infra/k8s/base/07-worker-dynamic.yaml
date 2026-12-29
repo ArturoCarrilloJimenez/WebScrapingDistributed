@@ -39,6 +39,11 @@ spec:
                   key: WORKER_NUM_MAX_CONCURRENT_TASKS_DYNAMIC
             - name: PARSER_TYPE
               value: "dynamic_playwright"
+            - name: PROXY_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: scraping-config
+                  key: PROXY_ENABLED_DYNAMIC
             - name: SQS_ENDPOINT_URL
               valueFrom:
                 secretKeyRef:

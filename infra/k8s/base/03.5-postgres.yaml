@@ -21,6 +21,8 @@ metadata:
   namespace: web-scraping-distributed
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: postgres
@@ -35,6 +37,8 @@ spec:
         runAsUser: 70
         runAsGroup: 70
         fsGroup: 70
+        appArmorProfile:
+          type: Unconfined
       containers:
         - name: postgres
           image: postgres:16-alpine
