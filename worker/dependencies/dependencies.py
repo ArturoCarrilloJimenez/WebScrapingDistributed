@@ -11,6 +11,7 @@ from infrastructure.storage.s3.adapter import S3StorageRepository
 from infrastructure.cache import BaseCacheAdapter, RedisCacheAdapter
 from scraping.services.storage_buffer import JobBufferService
 from scraping.services.run_reporter import WorkerRunReporter
+from scraping.services.traffic_metrics import TrafficMetricsService
 from scraping.security import HoneypotGuard, DomainRateLimiter, RobotsCacheService
 from scraping.parsers.extractor import UniversalDOMExtractor
 from scraping.parsers.factory import ParserFactory
@@ -64,6 +65,19 @@ _job_buffer_service_instance = None
 _rate_limiter_instance = None
 _robots_service_instance = None
 _run_reporter_instance = None
+_traffic_metrics_instance = None
+
+
+def get_traffic_metrics() -> TrafficMetricsService:
+    global _traffic_metrics_instance
+    if _traffic_metrics_instance is None:
+        _traffic_metrics_instance = TrafficMetricsService(
+            redis_host=settings.redis_host,
+            redis_port=settings.redis_port,
+            redis_password=settings.redis_password,
+            redis_db=settings.redis_db,
+        )
+    return _traffic_metrics_instance
 
 
 def get_run_reporter() -> WorkerRunReporter:
@@ -159,6 +173,7 @@ def get_parser_factory() -> ParserFactory:
         extractor=extractor,
         rate_limiter=get_domain_rate_limiter(),
         robots_service=get_robots_cache_service(),
+        traffic_metrics=get_traffic_metrics(),
     )
 
 

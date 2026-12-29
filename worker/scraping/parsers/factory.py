@@ -6,6 +6,7 @@ from infrastructure.network.client import SecureNetworkClient
 from scraping.parsers.dinamic_parse import DynamicParser
 from scraping.parsers.extractor import UniversalDOMExtractor
 from scraping.security import DomainRateLimiter, RobotsCacheService
+from scraping.services.traffic_metrics import TrafficMetricsService
 
 
 class ParserFactory:
@@ -15,12 +16,14 @@ class ParserFactory:
         extractor: Optional[UniversalDOMExtractor] = None,
         rate_limiter: Optional[DomainRateLimiter] = None,
         robots_service: Optional[RobotsCacheService] = None,
+        traffic_metrics: Optional[TrafficMetricsService] = None,
     ):
         """La factoría recibe por constructor la infraestructura de red, extractor y gobernanza."""
         self._network_client = network_client
         self._extractor = extractor or UniversalDOMExtractor()
         self._rate_limiter = rate_limiter
         self._robots_service = robots_service
+        self._traffic_metrics = traffic_metrics
 
         # Mapeo dinámico entre el Enum del modelo y la clase de estrategia
         self._registry: Dict[ParserType, Type[BaseParser]] = {
@@ -40,6 +43,7 @@ class ParserFactory:
                 extractor=self._extractor,
                 rate_limiter=self._rate_limiter,
                 robots_service=self._robots_service,
+                traffic_metrics=self._traffic_metrics,
             )
 
         return parser_cls(

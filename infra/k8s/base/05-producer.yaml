@@ -14,7 +14,8 @@ spec:
       labels:
         app: producer
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: producer-monitor-sa
+      automountServiceAccountToken: true
       containers:
         - name: producer
           image: arturocarrillojimenez/web-scraping-producer:latest
@@ -23,11 +24,11 @@ spec:
           resources:
             requests:
               cpu: "100m"
-              memory: "128Mi"
+              memory: "192Mi"
               ephemeral-storage: "50Mi"
             limits:
               cpu: "500m"
-              memory: "256Mi"
+              memory: "512Mi"
               ephemeral-storage: "200Mi"
           envFrom:
             - configMapRef:

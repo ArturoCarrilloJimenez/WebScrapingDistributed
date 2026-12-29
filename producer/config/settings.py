@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     fast_batch_default_deadline_seconds: int = 300
     fast_batch_watchdog_interval_seconds: float = 10.0
 
+    # Dashboard NiceGUI y Monitorizacion
+    dashboard_enabled: bool = True
+    monitor_cache_ttl_seconds: float = 5.0
+    proxy_budget_gb: float = 5.0
+    k8s_namespace: str = "web-scraping-distributed"
+
 
     # Se usa model_config con SettingsConfigDict
     model_config = SettingsConfigDict(
