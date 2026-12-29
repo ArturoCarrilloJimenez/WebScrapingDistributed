@@ -12,9 +12,11 @@ from dependencies.dependencies import (
     get_domain_policy_service,
     get_run_repository,
     get_run_tracking_service,
+    get_monitor_service,
 )
 from scraping.controller import routesScrapingTasks
 from scraping.domain_controller import domain_router
+from scraping.monitor_controller import monitor_router
 from config.settings import settings
 from shared.logging import Logger
 
@@ -96,6 +98,7 @@ async def lifespan(app: FastAPI):
         with suppress(asyncio.CancelledError):
             await bg_task
 
+    await get_monitor_service().close()
     await get_run_tracking_service().close()
     await get_task_producer().close()
     await get_task_producer_dynamic().close()
@@ -121,9 +124,18 @@ api_v1_router = APIRouter(prefix="/v1")
 # Rutas de la version 1
 api_v1_router.include_router(routesScrapingTasks)
 api_v1_router.include_router(domain_router)
+api_v1_router.include_router(monitor_router)
 
 # Importación de las rutas por version
 app.include_router(api_v1_router)
+
+if settings.dashboard_enabled:
+    try:
+        from dashboard import mount_dashboard
+
+        mount_dashboard(app, mount_path="/dashboard")
+    except Exception as exc:
+        logger.warning(f"No se pudo montar el dashboard NiceGUI: {exc}")
 
 if __name__ == "__main__":
     import uvicorn

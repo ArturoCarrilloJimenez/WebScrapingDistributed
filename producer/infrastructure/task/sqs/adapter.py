@@ -99,6 +99,36 @@ class SQSAioBotoAdapter(TaskProducer):
             errors=errors_report,
         )
 
+    async def get_queue_metrics(self) -> dict:
+        """Consulta en SQS el número aproximado de mensajes visibles, en vuelo y diferidos."""
+        try:
+            client = await self._get_client()
+            response = await client.get_queue_attributes(
+                QueueUrl=self.queue_url,
+                AttributeNames=[
+                    "ApproximateNumberOfMessages",
+                    "ApproximateNumberOfMessagesNotVisible",
+                    "ApproximateNumberOfMessagesDelayed",
+                ],
+            )
+            attrs = response.get("Attributes", {})
+            return {
+                "available": True,
+                "queue_url": self.queue_url,
+                "visible": int(attrs.get("ApproximateNumberOfMessages", 0)),
+                "in_flight": int(attrs.get("ApproximateNumberOfMessagesNotVisible", 0)),
+                "delayed": int(attrs.get("ApproximateNumberOfMessagesDelayed", 0)),
+            }
+        except Exception as exc:
+            return {
+                "available": False,
+                "queue_url": self.queue_url,
+                "visible": 0,
+                "in_flight": 0,
+                "delayed": 0,
+                "error": str(exc),
+            }
+
     async def close(self) -> None:
         if self._client:
             await self._client.__aexit__(None, None, None)

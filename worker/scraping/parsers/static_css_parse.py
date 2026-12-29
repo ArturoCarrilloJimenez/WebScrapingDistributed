@@ -10,6 +10,7 @@ from infrastructure.network.client import SecureNetworkClient
 from scraping.exceptions import ErrorCategory, ScrapingError
 from scraping.interfaces.interfaces import ParseResult
 from scraping.security import DomainRateLimiter, RobotsCacheService
+from scraping.services.traffic_metrics import TrafficMetricsService
 from shared.models import ScrapingTask
 from shared.models.parse_config.static_css import FollowLinkRule
 
@@ -32,12 +33,14 @@ class StaticCSSParser(BaseParser):
         robots_service: Optional[RobotsCacheService] = None,
         max_concurrent_dom_parses: Optional[int] = None,
         bs_parser: str = _DEFAULT_BS_PARSER,
+        traffic_metrics: Optional[TrafficMetricsService] = None,
     ):
         super().__init__()
         self.network_client = network_client
         self.extractor = extractor or UniversalDOMExtractor()
         self.rate_limiter = rate_limiter
         self.robots_service = robots_service
+        self.traffic_metrics = traffic_metrics
         self._max_concurrent_dom_parses = max(
             1,
             max_concurrent_dom_parses
@@ -74,6 +77,22 @@ class StaticCSSParser(BaseParser):
         )
 
         response = await session.get(target_url, allow_redirects=True)
+
+        if self.traffic_metrics is not None:
+            used_proxy = bool(
+                task.use_proxy is not False
+                and getattr(self.network_client, "proxy_provider", None) is not None
+            )
+            raw_content = getattr(response, "content", None)
+            byte_count = len(raw_content) if isinstance(raw_content, (bytes, bytearray)) else len(
+                (getattr(response, "text", "") or "").encode("utf-8", errors="ignore")
+            )
+            await self.traffic_metrics.record_response(
+                domain=urlparse(target_url).netloc,
+                job_id=task.job_id,
+                bytes_count=byte_count,
+                used_proxy=used_proxy,
+            )
 
         if response.status_code == 404:
             raise ScrapingError(

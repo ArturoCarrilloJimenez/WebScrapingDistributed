@@ -209,6 +209,22 @@ class RunRepositoryInterface(ABC):
     async def list_expired_fast_runs(self, now: datetime) -> List[RunStateResponse]:
         """Obtiene runs fast_batch activos cuyo deadline_at ya venció."""
 
+    @abstractmethod
+    async def list_recent_runs(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: Optional[str] = None,
+        job_id: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+    ) -> tuple[List[RunStateResponse], int]:
+        """Lista runs filtrados y paginados junto con el total coincidente."""
+
+    @abstractmethod
+    async def get_runs_summary_stats(self) -> Dict[str, Any]:
+        """Devuelve agregados globales y del día actual sobre scraping_runs."""
+
 
 class PostgresRunRepository(RunRepositoryInterface):
     """Implementación asíncrona con asyncpg y respaldo en memoria cuando Postgres no está conectado."""
@@ -473,3 +489,120 @@ class PostgresRunRepository(RunRepositoryInterface):
         except Exception as e:
             logger.error(f"Error al buscar runs expirados en PostgreSQL: {e}")
             return []
+
+    async def list_recent_runs(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: Optional[str] = None,
+        job_id: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+    ) -> tuple[List[RunStateResponse], int]:
+        """Lista ejecuciones recientes con filtros opcionales y paginación."""
+        if not self._pool:
+            items = list(self._memory_store.values())
+            if status:
+                items = [r for r in items if r.status.value == status]
+            if job_id:
+                needle = job_id.lower()
+                items = [r for r in items if needle in r.job_id.lower()]
+            if execution_mode:
+                items = [r for r in items if r.execution_mode.value == execution_mode]
+            items.sort(key=lambda r: r.timing.created_at, reverse=True)
+            return items[offset : offset + limit], len(items)
+
+        conditions: List[str] = []
+        params: List[Any] = []
+        if status:
+            params.append(status)
+            conditions.append(f"status = ${len(params)}")
+        if job_id:
+            params.append(f"%{job_id}%")
+            conditions.append(f"job_id ILIKE ${len(params)}")
+        if execution_mode:
+            params.append(execution_mode)
+            conditions.append(f"execution_mode = ${len(params)}")
+
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        count_query = f"SELECT COUNT(*) FROM scraping_runs {where_clause};"
+        data_query = (
+            f"SELECT * FROM scraping_runs {where_clause} "
+            f"ORDER BY created_at DESC LIMIT ${len(params) + 1} OFFSET ${len(params) + 2};"
+        )
+
+        try:
+            async with self._pool.acquire() as conn:
+                total = int(await conn.fetchval(count_query, *params) or 0)
+                rows = await conn.fetch(data_query, *params, limit, offset)
+                return [self._row_to_run(r) for r in rows], total
+        except Exception as e:
+            logger.error(f"Error al listar runs recientes en PostgreSQL: {e}")
+            return [], 0
+
+    async def get_runs_summary_stats(self) -> Dict[str, Any]:
+        """Calcula KPIs globales y del día actual (UTC) sobre scraping_runs."""
+        today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        if not self._pool:
+            runs = list(self._memory_store.values())
+            active = sum(
+                1
+                for r in runs
+                if r.status in (RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.COMPACTING, RunStatus.COMPACTING_PARTIAL)
+            )
+            today_runs = [r for r in runs if _ensure_utc(r.timing.created_at) >= today_start]
+            succeeded_today = sum(r.progress.succeeded for r in today_runs)
+            failed_today = sum(r.progress.failed for r in today_runs)
+            total_tasks_today = sum(r.progress.total_tasks for r in today_runs)
+            rows_today = sum(r.storage.total_rows_compacted for r in today_runs)
+            done_today = succeeded_today + failed_today
+            return {
+                "total_runs": len(runs),
+                "active_runs": active,
+                "runs_today": len(today_runs),
+                "total_tasks_today": total_tasks_today,
+                "succeeded_tasks_today": succeeded_today,
+                "failed_tasks_today": failed_today,
+                "success_rate_today": round((succeeded_today / done_today) * 100.0, 1) if done_today > 0 else 100.0,
+                "rows_compacted_today": rows_today,
+            }
+
+        query = """
+        SELECT
+            COUNT(*) AS total_runs,
+            COUNT(*) FILTER (WHERE status IN ('QUEUED', 'RUNNING', 'COMPACTING', 'COMPACTING_PARTIAL')) AS active_runs,
+            COUNT(*) FILTER (WHERE created_at >= $1) AS runs_today,
+            COALESCE(SUM(total_tasks) FILTER (WHERE created_at >= $1), 0) AS total_tasks_today,
+            COALESCE(SUM(succeeded_tasks) FILTER (WHERE created_at >= $1), 0) AS succeeded_tasks_today,
+            COALESCE(SUM(failed_tasks) FILTER (WHERE created_at >= $1), 0) AS failed_tasks_today,
+            COALESCE(SUM(total_rows_compacted) FILTER (WHERE created_at >= $1), 0) AS rows_compacted_today
+        FROM scraping_runs;
+        """
+        try:
+            async with self._pool.acquire() as conn:
+                row = await conn.fetchrow(query, today_start)
+                succeeded_today = int(row["succeeded_tasks_today"] or 0)
+                failed_today = int(row["failed_tasks_today"] or 0)
+                done_today = succeeded_today + failed_today
+                return {
+                    "total_runs": int(row["total_runs"] or 0),
+                    "active_runs": int(row["active_runs"] or 0),
+                    "runs_today": int(row["runs_today"] or 0),
+                    "total_tasks_today": int(row["total_tasks_today"] or 0),
+                    "succeeded_tasks_today": succeeded_today,
+                    "failed_tasks_today": failed_today,
+                    "success_rate_today": round((succeeded_today / done_today) * 100.0, 1) if done_today > 0 else 100.0,
+                    "rows_compacted_today": int(row["rows_compacted_today"] or 0),
+                }
+        except Exception as e:
+            logger.error(f"Error al calcular estadísticas de runs en PostgreSQL: {e}")
+            return {
+                "total_runs": 0,
+                "active_runs": 0,
+                "runs_today": 0,
+                "total_tasks_today": 0,
+                "succeeded_tasks_today": 0,
+                "failed_tasks_today": 0,
+                "success_rate_today": 100.0,
+                "rows_compacted_today": 0,
+            }

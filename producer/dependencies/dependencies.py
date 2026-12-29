@@ -8,9 +8,11 @@ from infrastructure.database import (
     PostgresDomainPolicyRepository,
     PostgresRunRepository,
 )
+from infrastructure.k8s import K8sMonitorClient
 from scraping.services.scraping_service import ScrapingOrchestrator
 from scraping.services.domain_policy_service import DomainPolicyService
 from scraping.services.run_tracking_service import RunTrackingService
+from scraping.services.monitor_service import MonitorService
 from fastapi import Depends
 
 _adapter_sqs_instance = SQSAioBotoAdapter(
@@ -58,6 +60,25 @@ _run_tracking_service_instance = RunTrackingService(
     redis_password=settings.redis_password,
     redis_db=settings.redis_db,
 )
+_k8s_monitor_client_instance = K8sMonitorClient(namespace=settings.k8s_namespace)
+_monitor_service_instance = MonitorService(
+    run_repository=_run_repository_instance,
+    domain_policy_service=_domain_policy_service_instance,
+    db_manager=_db_manager_instance,
+    k8s_client=_k8s_monitor_client_instance,
+    sqs_adapters={
+        "static": _adapter_sqs_instance,
+        "dynamic": _adapter_sqs_dinamic_instance,
+        "static_fast": _adapter_sqs_static_fast_instance,
+        "dynamic_fast": _adapter_sqs_dynamic_fast_instance,
+    },
+    redis_host=settings.redis_host,
+    redis_port=settings.redis_port,
+    redis_password=settings.redis_password,
+    redis_db=settings.redis_db,
+    cache_ttl_seconds=settings.monitor_cache_ttl_seconds,
+    proxy_budget_gb=settings.proxy_budget_gb,
+)
 
 
 # Proveedores de Infraestructura
@@ -95,6 +116,10 @@ def get_run_repository() -> PostgresRunRepository:
 
 def get_run_tracking_service() -> RunTrackingService:
     return _run_tracking_service_instance
+
+
+def get_monitor_service() -> MonitorService:
+    return _monitor_service_instance
 
 
 # Proveedor de Lógica de Negocio (Orquestador)
